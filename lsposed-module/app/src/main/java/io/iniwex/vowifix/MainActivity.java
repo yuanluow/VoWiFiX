@@ -63,6 +63,14 @@ public class MainActivity extends Activity {
     private Switch switchCellExemptCn;
     private final SlotViews[] slotViews = new SlotViews[2];
 
+    // AT&T 网络 MVNO（RedPocket）配置档卡片
+    private Switch switchProfileAtt;
+    private Switch switchProfileMbn;
+    private TextView badgeProfile;
+    private TextView tvProfileHint;
+    private TextView tvProfileMbnLine;
+    private TextView btnProfileApply;
+
     private TextView tvProgressBanner;
     private TextView btnHotAdapt;
     private TextView btnRefreshModem;
@@ -93,6 +101,8 @@ public class MainActivity extends Activity {
         TextView badgeCellBlock;
         Switch switchCellBlock;
         TextView tvCellBlockHint;
+        Switch switchCellBind;
+        TextView tvCellBindHint;
     }
 
     @Override
@@ -189,6 +199,7 @@ public class MainActivity extends Activity {
         root.addView(buildHeader());
         root.addView(buildOverviewCard());
         root.addView(buildSlotsCard());
+        root.addView(buildProfileCard());
         root.addView(buildActionsCard());
         root.addView(buildLogCard());
 
@@ -491,10 +502,265 @@ public class MainActivity extends Activity {
             sv.tvCellBlockHint.setTextColor(palette.textMuted);
             sv.box.addView(sv.tvCellBlockHint);
 
+            // 仅对当前这张卡生效：同一卡槽切到其他 eSIM 配置（如 Voxi）时自动放行蜂窝
+            LinearLayout bindRow = new LinearLayout(this);
+            bindRow.setOrientation(LinearLayout.HORIZONTAL);
+            bindRow.setGravity(Gravity.CENTER_VERTICAL);
+            LinearLayout.LayoutParams bindLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            bindLp.topMargin = UiHelper.dp(this, 6);
+            bindRow.setLayoutParams(bindLp);
+
+            sv.tvCellBindHint = new TextView(this);
+            sv.tvCellBindHint.setText("仅限当前这张卡");
+            sv.tvCellBindHint.setTextColor(palette.textSecondary);
+            sv.tvCellBindHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            sv.tvCellBindHint.setLayoutParams(new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            bindRow.addView(sv.tvCellBindHint);
+
+            sv.switchCellBind = new Switch(this);
+            sv.switchCellBind.setOnCheckedChangeListener((btn, checked) -> onCellBindSwitchChanged(slotIdx, checked));
+            bindRow.addView(sv.switchCellBind);
+            sv.box.addView(bindRow);
+
             slotViews[i] = sv;
             card.addView(sv.box);
         }
         return card;
+    }
+
+    private View buildProfileCard() {
+        LinearLayout card = UiHelper.makeCard(this, palette);
+        card.addView(UiHelper.makeSectionTitle(this, palette, "AT&T 网络 MVNO 配置档（RedPocket）"));
+
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout col = new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        LinearLayout titleRow = new LinearLayout(this);
+        titleRow.setOrientation(LinearLayout.HORIZONTAL);
+        titleRow.setGravity(Gravity.CENTER_VERTICAL);
+        TextView tvTitle = new TextView(this);
+        tvTitle.setText("启用配置档");
+        tvTitle.setTextColor(palette.textPrimary);
+        tvTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        tvTitle.setTypeface(Typeface.DEFAULT_BOLD);
+        titleRow.addView(tvTitle);
+        badgeProfile = UiHelper.makeBadge(this, "未开启", palette.neutral, palette.neutralBg);
+        LinearLayout.LayoutParams bLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        bLp.leftMargin = UiHelper.dp(this, 6);
+        badgeProfile.setLayoutParams(bLp);
+        titleRow.addView(badgeProfile);
+        col.addView(titleRow);
+
+        tvProfileHint = new TextView(this);
+        tvProfileHint.setTextColor(palette.textSecondary);
+        tvProfileHint.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        tvProfileHint.setText("对 PLMN " + CarrierProfile.DEFAULT_PLMNS + " 的卡：运营商名显示「" + CarrierProfile.DEFAULT_NAME
+                + "」、开启跨卡 Wi-Fi 通话（卡 2 流量兜底）、Wi-Fi 通话掉线自动重连");
+        col.addView(tvProfileHint);
+
+        switchProfileAtt = new Switch(this);
+        switchProfileAtt.setOnCheckedChangeListener((b, c) -> onProfileSwitchChanged(c));
+        row.addView(col);
+        row.addView(switchProfileAtt);
+        card.addView(row);
+
+        card.addView(UiHelper.makeDivider(this, palette, 10));
+
+        LinearLayout mbnRow = new LinearLayout(this);
+        mbnRow.setOrientation(LinearLayout.HORIZONTAL);
+        mbnRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout mbnCol = new LinearLayout(this);
+        mbnCol.setOrientation(LinearLayout.VERTICAL);
+        mbnCol.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView tvMbn = new TextView(this);
+        tvMbn.setText("保持墨西哥 AT&T 基带配置 (MBN)");
+        tvMbn.setTextColor(palette.textPrimary);
+        tvMbn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+        tvMbn.setTypeface(Typeface.DEFAULT_BOLD);
+        mbnCol.addView(tvMbn);
+        tvProfileMbnLine = new TextView(this);
+        tvProfileMbnLine.setTextColor(palette.textSecondary);
+        tvProfileMbnLine.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+        tvProfileMbnLine.setText("基带每次加载 SIM 会自动选回美国 AT&T 配置（漫游禁 VoWiFi）；开启后守护会自动切回并保持（切换时基带重启约 1 分钟）");
+        mbnCol.addView(tvProfileMbnLine);
+        switchProfileMbn = new Switch(this);
+        switchProfileMbn.setOnCheckedChangeListener((b, c) -> onProfileMbnSwitchChanged(c));
+        mbnRow.addView(mbnCol);
+        mbnRow.addView(switchProfileMbn);
+        card.addView(mbnRow);
+
+        btnProfileApply = UiHelper.makeActionButton(this, palette, "立即重新应用配置档", UiHelper.BTN_SECONDARY);
+        LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        btnLp.topMargin = UiHelper.dp(this, 10);
+        btnProfileApply.setLayoutParams(btnLp);
+        btnProfileApply.setOnClickListener(v -> onProfileApplyClicked());
+        card.addView(btnProfileApply);
+        return card;
+    }
+
+    private void renderProfileCard(TelephonyProbe.FullSnapshot snap) {
+        if (switchProfileAtt == null) {
+            return;
+        }
+        suppressSwitchEvent = true;
+        switchProfileAtt.setChecked(snap.hasRoot && snap.profileEnabled);
+        switchProfileMbn.setChecked(snap.hasRoot && snap.profileEnabled && snap.profileMbn);
+        suppressSwitchEvent = false;
+        switchProfileAtt.setEnabled(!busy && snap.hasRoot);
+        switchProfileMbn.setEnabled(!busy && snap.hasRoot && snap.profileEnabled);
+
+        tvProfileHint.setText("对 PLMN " + snap.profilePlmns + " 的卡：运营商名显示「" + snap.profileName
+                + "」、开启跨卡 Wi-Fi 通话（卡 2 流量兜底）、Wi-Fi 通话掉线自动重连");
+
+        boolean matched = false;
+        for (int i = 0; i < 2; i++) {
+            if (snap.slots[i] != null && snap.slots[i].isSimLoaded()
+                    && CellBlockConfig.plmnMatchesBinding(snap.profilePlmns, snap.slots[i].simNumeric)) {
+                matched = true;
+            }
+        }
+        if (!snap.hasRoot) {
+            UiHelper.styleBadge(this, badgeProfile, "需 Root", palette.neutral, palette.neutralBg);
+        } else if (!snap.profileEnabled) {
+            UiHelper.styleBadge(this, badgeProfile, "未开启", palette.neutral, palette.neutralBg);
+        } else if (!matched) {
+            UiHelper.styleBadge(this, badgeProfile, "已开启 · 当前无匹配卡", palette.info, palette.infoBg);
+        } else if (snap.lsposedActive) {
+            UiHelper.styleBadge(this, badgeProfile, "生效中", palette.success, palette.successBg);
+        } else {
+            UiHelper.styleBadge(this, badgeProfile, "需启用 Hook", palette.warning, palette.warningBg);
+        }
+
+        if (!snap.hasRoot || !snap.profileEnabled || !snap.profileMbn) {
+            tvProfileMbnLine.setText("基带每次加载 SIM 会自动选回美国 AT&T 配置（漫游禁 VoWiFi）；开启后守护会自动切回并保持（切换时基带重启约 1 分钟）");
+            tvProfileMbnLine.setTextColor(palette.textSecondary);
+        } else if (snap.isProfileMbnActive()) {
+            tvProfileMbnLine.setText("卡 1 当前基带配置: 墨西哥 AT&T（目标配置已生效）");
+            tvProfileMbnLine.setTextColor(palette.success);
+        } else if (snap.mbnSelectedSlot0.isEmpty()) {
+            tvProfileMbnLine.setText("卡 1 当前基带配置: 未知（基带未就绪或查询失败）");
+            tvProfileMbnLine.setTextColor(palette.textMuted);
+        } else {
+            tvProfileMbnLine.setText("卡 1 当前基带配置: " + snap.mbnSelectedSlot0.substring(0, 8) + "…（非目标，守护将在 SIM 稳定后切换）");
+            tvProfileMbnLine.setTextColor(palette.warning);
+        }
+        UiHelper.applyButtonStyle(this, palette, btnProfileApply, UiHelper.BTN_SECONDARY,
+                !busy && snap.hasRoot && snap.profileEnabled && snap.moduleInstalled);
+    }
+
+    private void onProfileSwitchChanged(boolean checked) {
+        if (suppressSwitchEvent || busy || latestSnapshot == null || !latestSnapshot.hasRoot) {
+            return;
+        }
+        applyProfileAsync(checked, latestSnapshot.profileMbn);
+    }
+
+    private void onProfileMbnSwitchChanged(boolean checked) {
+        if (suppressSwitchEvent || busy || latestSnapshot == null || !latestSnapshot.hasRoot) {
+            return;
+        }
+        applyProfileAsync(latestSnapshot.profileEnabled, checked);
+    }
+
+    private void applyProfileAsync(final boolean enabled, final boolean mbn) {
+        setBusy(true, "正在保存配置档...");
+        worker.execute(() -> {
+            String script = CarrierProfile.buildApplyShellScript(
+                    enabled, latestSnapshot.profilePlmns, latestSnapshot.profileName, mbn, "ui");
+            RootShell.Result r = RootShell.execRoot(script, 15);
+            mainHandler.post(() -> {
+                if (isDestroyed()) {
+                    return;
+                }
+                setBusy(false, r.isSuccess()
+                        ? (enabled ? "配置档已保存，守护会在后台自动应用" : "配置档已关闭")
+                        : "保存配置档失败: " + summarizeLastLine(r.stderr));
+                refreshStateAsync(false, true, true);
+                schedulePostCellActionRefresh();
+            });
+        });
+    }
+
+    private void onProfileApplyClicked() {
+        if (busy || latestSnapshot == null || !latestSnapshot.hasRoot || !latestSnapshot.profileEnabled) {
+            return;
+        }
+        setBusy(true, "正在重新应用配置档（切换基带配置时约需 1 分钟）...");
+        worker.execute(() -> {
+            String script = "sh '" + RootShell.MODULE_DIR + "/service.sh' --profile-now 2>&1";
+            RootShell.Result r = RootShell.execRootStreaming(script, 150, line -> mainHandler.post(() -> {
+                if (isDestroyed()) {
+                    return;
+                }
+                String t = line.trim();
+                if (t.startsWith("PROFILE_MBN_ACTIVATING")) {
+                    showProgressNotice("已下发墨西哥 AT&T 配置，基带重启中（约 60 秒）...");
+                } else if (t.startsWith("PROFILE_IMS_RESTART")) {
+                    showProgressNotice("重启 IMS，等待 Wi-Fi 通话重新注册...");
+                } else if (t.startsWith("PROFILE_MBN_REVERTED")) {
+                    showProgressNotice("基带又自动选回了原配置，守护会在 30 秒后重试");
+                } else if (t.startsWith("PROFILE_CALL_ACTIVE")) {
+                    showProgressNotice("正在通话，已暂缓切换基带配置");
+                }
+            }));
+            mainHandler.post(() -> {
+                if (isDestroyed()) {
+                    return;
+                }
+                String out = r.stdout;
+                String msg;
+                if (out.contains("PROFILE_DISABLED")) {
+                    msg = "配置档未开启";
+                } else if (out.contains("PROFILE_NO_MATCHING_SIM")) {
+                    msg = "当前没有命中配置档 PLMN 的 SIM 卡";
+                } else if (out.contains("PROFILE_CALL_ACTIVE")) {
+                    msg = "正在通话，已暂缓；稍后再试";
+                } else {
+                    String ims = "";
+                    for (String l : out.split("\n")) {
+                        if (l.startsWith("PROFILE_IMS ")) {
+                            ims = l.substring("PROFILE_IMS ".length()).trim();
+                        }
+                    }
+                    msg = "配置档已重新应用" + (ims.isEmpty() ? "" : "（" + ims.replace("=", ": ").replace("slot0", "卡1").replace("slot1", "卡2") + "）");
+                    if (ims.endsWith("=")) {
+                        msg = "已重新应用，但 Wi-Fi 通话仍未注册；请确认 Wi-Fi 通话开关已打开且已连 Wi-Fi 或卡 2 有流量，守护会继续重试";
+                    }
+                }
+                setBusy(false, msg);
+                refreshStateAsync(false, true, true);
+                schedulePostCellActionRefresh();
+            });
+        });
+    }
+
+    private void onCellBindSwitchChanged(int slotIndex, boolean isChecked) {
+        if (suppressSwitchEvent || busy || latestSnapshot == null || !latestSnapshot.hasRoot) {
+            return;
+        }
+        String[] bind = new String[]{latestSnapshot.cellBlock[0].plmnBinding, latestSnapshot.cellBlock[1].plmnBinding};
+        if (isChecked) {
+            String sim = latestSnapshot.slots[slotIndex] != null ? latestSnapshot.slots[slotIndex].simNumeric : "";
+            if (sim == null || sim.trim().isEmpty()) {
+                syncCellSwitchesFromSnapshot();
+                Toast.makeText(this, "当前卡槽没有已加载的 SIM，无法绑定", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            bind[slotIndex] = sim.trim();
+        } else {
+            bind[slotIndex] = "";
+        }
+        applyCellBlockConfigAsync(
+                latestSnapshot.cellBlock[0].ruleEnabled, latestSnapshot.cellBlock[1].ruleEnabled,
+                latestSnapshot.cellExemptCn, bind[0], bind[1]);
     }
 
     private TextView makeSlotSubLine(int topMarginDp) {
@@ -732,6 +998,7 @@ public class MainActivity extends Activity {
         for (int i = 0; i < 2; i++) {
             renderSlot(slotViews[i], snap.slots[i], snap.efs[i], snap.cellBlock[i], snap.hasRoot);
         }
+        renderProfileCard(snap);
 
         if (!snap.hasRoot) {
             tvLogBody.setText("未获取 Root 权限，无法读取 " + RootShell.LOG_PATH);
@@ -818,8 +1085,19 @@ public class MainActivity extends Activity {
 
         suppressSwitchEvent = true;
         sv.switchCellBlock.setChecked(hasRoot && cb.ruleEnabled);
+        sv.switchCellBind.setChecked(hasRoot && !cb.plmnBinding.isEmpty());
         suppressSwitchEvent = false;
         sv.switchCellBlock.setEnabled(!busy && hasRoot);
+        sv.switchCellBind.setEnabled(!busy && hasRoot && (!cb.plmnBinding.isEmpty() || slot.isSimLoaded()));
+        if (!cb.plmnBinding.isEmpty()) {
+            boolean hit = slot.isSimLoaded() && CellBlockConfig.plmnMatchesBinding(cb.plmnBinding, slot.simNumeric);
+            sv.tvCellBindHint.setText("仅限 PLMN " + cb.plmnBinding + " 的卡"
+                    + (slot.isSimLoaded() ? (hit ? "（当前卡命中）" : "（当前卡不命中 · 蜂窝正常）") : ""));
+            sv.tvCellBindHint.setTextColor(hit ? palette.textSecondary : palette.info);
+        } else {
+            sv.tvCellBindHint.setText("仅限当前这张卡（关 = 该卡槽任何卡都生效）");
+            sv.tvCellBindHint.setTextColor(palette.textSecondary);
+        }
 
         if (!hasRoot) {
             sv.tvIniStatus.setText("配置合并: 需要 Root 权限");
@@ -923,7 +1201,13 @@ public class MainActivity extends Activity {
             if (slotViews[i] != null && slotViews[i].switchCellBlock != null) {
                 slotViews[i].switchCellBlock.setChecked(
                         latestSnapshot.hasRoot && latestSnapshot.cellBlock[i].ruleEnabled);
+                slotViews[i].switchCellBind.setChecked(
+                        latestSnapshot.hasRoot && !latestSnapshot.cellBlock[i].plmnBinding.isEmpty());
             }
+        }
+        if (switchProfileAtt != null) {
+            switchProfileAtt.setChecked(latestSnapshot.hasRoot && latestSnapshot.profileEnabled);
+            switchProfileMbn.setChecked(latestSnapshot.hasRoot && latestSnapshot.profileEnabled && latestSnapshot.profileMbn);
         }
         suppressSwitchEvent = false;
     }
@@ -957,6 +1241,14 @@ public class MainActivity extends Activity {
 
     private void applyCellBlockConfigAsync(
             final boolean slot0Block, final boolean slot1Block, final boolean exemptCn) {
+        applyCellBlockConfigAsync(slot0Block, slot1Block, exemptCn,
+                latestSnapshot != null ? latestSnapshot.cellBlock[0].plmnBinding : "",
+                latestSnapshot != null ? latestSnapshot.cellBlock[1].plmnBinding : "");
+    }
+
+    private void applyCellBlockConfigAsync(
+            final boolean slot0Block, final boolean slot1Block, final boolean exemptCn,
+            final String slot0Plmn, final String slot1Plmn) {
         if (busy || latestSnapshot == null || !latestSnapshot.hasRoot) {
             return;
         }
@@ -972,7 +1264,8 @@ public class MainActivity extends Activity {
                 });
                 return;
             }
-            String script = CellBlockConfig.buildApplyRulesShellScript(slot0Block, slot1Block, exemptCn, "ui");
+            String script = CellBlockConfig.buildApplyRulesShellScript(
+                    slot0Block, slot1Block, exemptCn, slot0Plmn, slot1Plmn, "ui");
             RootShell.Result r = RootShell.execRoot(script, 20);
             mainHandler.post(() -> {
                 if (isDestroyed()) {
@@ -1517,7 +1810,15 @@ public class MainActivity extends Activity {
         for (int i = 0; i < 2; i++) {
             if (slotViews[i] != null && slotViews[i].switchCellBlock != null) {
                 slotViews[i].switchCellBlock.setEnabled(!busy && hasRoot);
+                slotViews[i].switchCellBind.setEnabled(!busy && hasRoot);
             }
+        }
+        if (switchProfileAtt != null) {
+            boolean en = latestSnapshot != null && latestSnapshot.profileEnabled;
+            switchProfileAtt.setEnabled(!busy && hasRoot);
+            switchProfileMbn.setEnabled(!busy && hasRoot && en);
+            UiHelper.applyButtonStyle(this, palette, btnProfileApply, UiHelper.BTN_SECONDARY,
+                    !busy && hasRoot && en && latestSnapshot.moduleInstalled);
         }
     }
 

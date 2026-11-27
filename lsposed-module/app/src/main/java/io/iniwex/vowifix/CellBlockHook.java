@@ -34,9 +34,11 @@ public final class CellBlockHook {
     private static final long LOCK_DEBOUNCE_MS = 65_000L;
     private static final long SELF_AUTO_RESTORE_WINDOW_MS = 5_000L;
     private static final long CALL_IDLE_RESYNC_POLL_MS = 5_000L;
+    private static final long GUARD_PERIOD_MS = 20_000L;
 
     private static final Object STATE_LOCK = new Object();
     private static final AtomicBoolean OBSERVER_REGISTERED = new AtomicBoolean(false);
+    private static final AtomicBoolean GUARD_STARTED = new AtomicBoolean(false);
     private static final int[] LAST_REPORTED_RAF = new int[]{-1, -1};
     private static final boolean[] MANAGED_BLOCKED = new boolean[]{false, false};
     private static final long[] LAST_LOCK_TRIGGER_MS = new long[]{0L, 0L};
@@ -182,6 +184,9 @@ public final class CellBlockHook {
 
     private static void reconcileSlotSelectionIfNeeded(
             ClassLoader cl, Context ctx, Object phone, int slotId, ServiceState ss) {
+        if (isSlotReloading(ctx, slotId)) {
+            return;
+        }
         boolean shouldBlock = shouldInterceptSlot(ctx, slotId);
         if (!isPhoneIdle(phone)) {
             if ((shouldBlock && !isAlreadyLockedOnBlockPlmn(phone, ss))
@@ -569,8 +574,11 @@ public final class CellBlockHook {
             cr.registerContentObserver(Settings.Global.getUriFor(CellBlockConfig.KEY_BLOCK_SLOT0), false, obs);
             cr.registerContentObserver(Settings.Global.getUriFor(CellBlockConfig.KEY_BLOCK_SLOT1), false, obs);
             cr.registerContentObserver(Settings.Global.getUriFor(CellBlockConfig.KEY_EXEMPT_CN), false, obs);
+            cr.registerContentObserver(Settings.Global.getUriFor(CellBlockConfig.slotPlmnKey(0)), false, obs);
+            cr.registerContentObserver(Settings.Global.getUriFor(CellBlockConfig.slotPlmnKey(1)), false, obs);
             XposedBridge.log(TAG + "Registered Settings.Global cell-block observer");
             scheduleSyncAllPhones(phoneCl);
+            startPeriodicGuard(phoneCl);
         } catch (Throwable t) {
             OBSERVER_REGISTERED.set(false);
             XposedBridge.log(TAG + "Failed to register observer: " + t);
@@ -710,6 +718,9 @@ public final class CellBlockHook {
                     Object phone = getPhoneBySlot(cl, i);
                     Context ctx = safeGetContext(phone);
                     if (phone == null || ctx == null) {
+                        continue;
+                    }
+                    if (isSlotReloading(ctx, i)) {
                         continue;
                     }
                     boolean shouldBlock = shouldInterceptSlot(ctx, i);
@@ -969,22 +980,90 @@ public final class CellBlockHook {
             return false;
         }
 
+        String plmn = getSlotProp("gsm.sim.operator.numeric", slotId);
+        if (plmn.isEmpty()) {
+            plmn = getSimOperatorNumericFallback(ctx, slotId);
+        }
+
+        // 规则绑定了具体卡（如 RedPocket 310280）时，仅该卡锁空网；同槽位换成其他 eSIM 配置则放行蜂窝
+        String binding = "";
+        try {
+            String raw = Settings.Global.getString(cr, CellBlockConfig.slotPlmnKey(slotId));
+            binding = raw == null ? "" : raw.trim();
+        } catch (Throwable ignored) {
+        }
+        if (!binding.isEmpty() && !CellBlockConfig.plmnMatchesBinding(binding, plmn)) {
+            return false;
+        }
+
         int exemptCn = 1;
         try {
             exemptCn = Settings.Global.getInt(cr, CellBlockConfig.KEY_EXEMPT_CN, 1);
         } catch (Throwable ignored) {
         }
         if (exemptCn == 1) {
-            String plmn = getSlotProp("gsm.sim.operator.numeric", slotId);
-            if (plmn.isEmpty()) {
-                plmn = getSimOperatorNumericFallback(ctx, slotId);
-            }
             // SIM 尚在初始化读号时保守放行，防止在获取到真实 PLMN 前误锁国内 460 卡
             if (plmn.isEmpty() || CellBlockConfig.isChinaMainlandPlmn(plmn)) {
                 return false;
             }
         }
         return true;
+    }
+
+    /**
+     * 规则已开启但 SIM 正处于 NOT_READY/IMSI 等重载中间态（切 eSIM、MCFG 热刷新、基带重启）：
+     * 此时既不锁网也不恢复自动选网，等 LOADED 后再裁决，避免基带趁解锁窗口驻留到真实漫游网。
+     */
+    static boolean isSlotReloading(Context ctx, int slotId) {
+        if (ctx == null || slotId < 0 || slotId >= 2) {
+            return false;
+        }
+        try {
+            if (Settings.Global.getInt(ctx.getContentResolver(), CellBlockConfig.slotBlockKey(slotId), 0) != 1) {
+                return false;
+            }
+        } catch (Throwable t) {
+            return false;
+        }
+        String simState = getSlotProp("gsm.sim.state", slotId);
+        if (simState.isEmpty() || "LOADED".equalsIgnoreCase(simState) || "ABSENT".equalsIgnoreCase(simState)) {
+            return false;
+        }
+        return true;
+    }
+
+    /**
+     * 周期守护：规则开启期间每 20 秒复核一次，补上基带重启/刷新后系统不再上报 ServiceState 变化而漏锁的情况。
+     */
+    private static void startPeriodicGuard(final ClassLoader cl) {
+        if (!GUARD_STARTED.compareAndSet(false, true)) {
+            return;
+        }
+        MAIN_HANDLER.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    boolean anyRule = false;
+                    for (int i = 0; i < 2 && !anyRule; i++) {
+                        Object p = getPhoneBySlot(cl, i);
+                        Context c = safeGetContext(p);
+                        if (c != null) {
+                            try {
+                                anyRule = Settings.Global.getInt(c.getContentResolver(),
+                                        CellBlockConfig.slotBlockKey(i), 0) == 1;
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                    }
+                    if (anyRule) {
+                        scheduleSyncAllPhones(cl);
+                    }
+                } catch (Throwable ignored) {
+                }
+                MAIN_HANDLER.postDelayed(this, GUARD_PERIOD_MS);
+            }
+        }, GUARD_PERIOD_MS);
+        XposedBridge.log(TAG + "Periodic cell-block guard started (" + (GUARD_PERIOD_MS / 1000) + "s)");
     }
 
     private static String getSimOperatorNumericFallback(Context ctx, int slotId) {

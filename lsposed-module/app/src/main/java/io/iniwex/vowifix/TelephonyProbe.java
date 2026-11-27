@@ -157,6 +157,8 @@ public final class TelephonyProbe {
 
     public static final class CellBlockSlotStatus {
         public boolean ruleEnabled = false;
+        /** 规则绑定的 SIM PLMN 列表（空 = 该槽位任意卡） */
+        public String plmnBinding = "";
         public boolean exemptCnActive = false;
         public boolean manualSelection = false;
         public int modemRaf = 0;
@@ -203,8 +205,19 @@ public final class TelephonyProbe {
         public boolean cellExemptCn = true;
         public CellBlockSlotStatus[] cellBlock = new CellBlockSlotStatus[]{
                 new CellBlockSlotStatus(), new CellBlockSlotStatus()};
+        // AT&T MVNO 配置档
+        public boolean profileEnabled = false;
+        public String profilePlmns = CarrierProfile.DEFAULT_PLMNS;
+        public String profileName = CarrierProfile.DEFAULT_NAME;
+        public boolean profileMbn = true;
+        /** 基带当前为卡 1 选中的 SW MBN 配置 ID（SHA-1），未知为空 */
+        public String mbnSelectedSlot0 = "";
         public String serviceLog = "";
         public String errorNote = "";
+
+        public boolean isProfileMbnActive() {
+            return CarrierProfile.MBN_ID.equalsIgnoreCase(mbnSelectedSlot0);
+        }
 
         public boolean hasDiagBackend() {
             return diagBackend != null && !diagBackend.isEmpty()
@@ -431,8 +444,21 @@ public final class TelephonyProbe {
                 .append("  SLOT1_BLOCK=$(sed -nE 's/^SLOT1_BLOCK=([01]).*/\\1/p' \"$CONF\" | head -n 1)\n")
                 .append("  EXEMPT_CN_460=$(sed -nE 's/^EXEMPT_CN_460=([01]).*/\\1/p' \"$CONF\" | head -n 1)\n")
                 .append("  CB0=\"${SLOT0_BLOCK:-0}\"; CB1=\"${SLOT1_BLOCK:-0}\"; CEX=\"${EXEMPT_CN_460:-1}\"\n")
+                .append("  CP0=$(sed -nE 's/^SLOT0_PLMN=([0-9,]*).*/\\1/p' \"$CONF\" | head -n 1)\n")
+                .append("  CP1=$(sed -nE 's/^SLOT1_PLMN=([0-9,]*).*/\\1/p' \"$CONF\" | head -n 1)\n")
                 .append("fi\n")
                 .append("echo \"CELL_CONF:${CB0}:${CB1}:${CEX}\"\n")
+                .append("echo \"CELL_PLMN:${CP0}:${CP1}\"\n")
+                .append("PCONF='").append(CarrierProfile.CONF_PATH).append("'\n")
+                .append("if [ -f \"$PCONF\" ]; then\n")
+                .append("  PEN=$(sed -nE 's/^ATT_PROFILE=([01]).*/\\1/p' \"$PCONF\" | head -n 1)\n")
+                .append("  PPL=$(sed -nE 's/^ATT_PLMN=([0-9,]*).*/\\1/p' \"$PCONF\" | head -n 1)\n")
+                .append("  PMB=$(sed -nE 's/^ATT_MBN=([01]).*/\\1/p' \"$PCONF\" | head -n 1)\n")
+                .append("  PNM=$(sed -nE 's/^ATT_NAME=(.*)$/\\1/p' \"$PCONF\" | head -n 1)\n")
+                .append("  echo \"PROFILE_CONF:${PEN:-0}:${PPL}:${PMB:-1}:${PNM}\"\n")
+                .append("fi\n")
+                .append(RootShell.resolveBinarySnippet())
+                .append("[ -n \"$BIN\" ] && \"$BIN\" mbn selected slot0 --no-lock 2>/dev/null | grep '^MBN_SELECTED' || true\n")
                 .append("MR0=$(settings get global ").append(CellBlockConfig.KEY_MODEM_RAF_PREFIX).append("0 2>/dev/null | tr -dc '0-9')\n")
                 .append("MR1=$(settings get global ").append(CellBlockConfig.KEY_MODEM_RAF_PREFIX).append("1 2>/dev/null | tr -dc '0-9')\n")
                 .append("echo \"CELL_MRAF:${MR0:-0}:${MR1:-0}\"\n")
@@ -603,6 +629,36 @@ public final class TelephonyProbe {
                     snap.cellBlock[0].ruleEnabled = "1".equals(p[1].trim());
                     snap.cellBlock[1].ruleEnabled = "1".equals(p[2].trim());
                     snap.cellExemptCn = !"0".equals(p[3].trim());
+                }
+                continue;
+            }
+            if (t.startsWith("CELL_PLMN:")) {
+                String[] p = t.split(":", -1);
+                if (p.length >= 3) {
+                    snap.cellBlock[0].plmnBinding = p[1].trim();
+                    snap.cellBlock[1].plmnBinding = p[2].trim();
+                }
+                continue;
+            }
+            if (t.startsWith("PROFILE_CONF:")) {
+                String[] p = t.split(":", 5);
+                if (p.length >= 4) {
+                    snap.profileEnabled = "1".equals(p[1].trim());
+                    if (!p[2].trim().isEmpty()) {
+                        snap.profilePlmns = p[2].trim();
+                    }
+                    snap.profileMbn = !"0".equals(p[3].trim());
+                    if (p.length >= 5 && !p[4].trim().isEmpty()) {
+                        snap.profileName = p[4].trim();
+                    }
+                }
+                continue;
+            }
+            if (t.startsWith("MBN_SELECTED")) {
+                int idx = t.indexOf("id=");
+                if (idx >= 0) {
+                    String id = t.substring(idx + 3).trim();
+                    snap.mbnSelectedSlot0 = "none".equals(id) ? "" : id;
                 }
                 continue;
             }

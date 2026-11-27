@@ -14,6 +14,49 @@ public final class CellBlockConfig {
     public static final String KEY_BLOCK_SLOT1 = "vowifix_cell_block_slot1";
     public static final String KEY_EXEMPT_CN = "vowifix_cell_exempt_cn";
     public static final String KEY_MODEM_RAF_PREFIX = "vowifix_modem_raf_slot";
+    // 规则绑定的 SIM 归属 PLMN 列表（逗号分隔，空 = 该槽位任意卡）：仅命中的卡才锁空网，切到其他卡（如 Voxi）自动恢复蜂窝
+    public static final String KEY_BLOCK_PLMN_PREFIX = "vowifix_cell_block_plmn";
+
+    public static String slotPlmnKey(int slotIndex) {
+        return KEY_BLOCK_PLMN_PREFIX + (slotIndex == 1 ? 1 : 0);
+    }
+
+    /**
+     * 判断 SIM PLMN 是否命中规则绑定列表；列表为空视为对任意卡生效。
+     */
+    public static boolean plmnMatchesBinding(String binding, String simNumeric) {
+        if (binding == null || binding.trim().isEmpty()) {
+            return true;
+        }
+        String sim = simNumeric == null ? "" : simNumeric.trim();
+        if (sim.isEmpty()) {
+            return false;
+        }
+        for (String p : binding.split(",")) {
+            String t = p.trim();
+            if (!t.isEmpty() && sim.equals(t)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public static String sanitizePlmnList(String raw) {
+        if (raw == null) {
+            return "";
+        }
+        StringBuilder sb = new StringBuilder();
+        for (String p : raw.split("[,\\s;]+")) {
+            String t = p.trim();
+            if (t.matches("\\d{5,6}")) {
+                if (sb.length() > 0) {
+                    sb.append(',');
+                }
+                sb.append(t);
+            }
+        }
+        return sb.toString();
+    }
 
     // AOSP TelephonyManager / RadioAccessFamily 网络制式位掩码常量（保留用于旧版快照平滑迁移清理）
     public static final int RAF_CDMA = 8;
@@ -144,9 +187,17 @@ public final class CellBlockConfig {
      */
     public static String buildApplyRulesShellScript(
             boolean slot0Block, boolean slot1Block, boolean exemptCn, String logTag) {
+        return buildApplyRulesShellScript(slot0Block, slot1Block, exemptCn, "", "", logTag);
+    }
+
+    public static String buildApplyRulesShellScript(
+            boolean slot0Block, boolean slot1Block, boolean exemptCn,
+            String slot0Plmn, String slot1Plmn, String logTag) {
         String s0 = slot0Block ? "1" : "0";
         String s1 = slot1Block ? "1" : "0";
         String ex = exemptCn ? "1" : "0";
+        String p0 = sanitizePlmnList(slot0Plmn);
+        String p1 = sanitizePlmnList(slot1Plmn);
         String tag = (logTag == null || logTag.isEmpty()) ? "ui" : logTag;
 
         return ""
@@ -159,16 +210,20 @@ public final class CellBlockConfig {
                 + "SLOT0_BLOCK=" + s0 + "\n"
                 + "SLOT1_BLOCK=" + s1 + "\n"
                 + "EXEMPT_CN_460=" + ex + "\n"
+                + "SLOT0_PLMN=" + p0 + "\n"
+                + "SLOT1_PLMN=" + p1 + "\n"
                 + "CONF_EOF\n"
                 + "chmod 0644 \"$TMP_CONF\"\n"
                 + "mv -f \"$TMP_CONF\" \"$CONF\"\n"
                 + "settings put global " + KEY_EXEMPT_CN + " " + ex + " >/dev/null 2>&1\n"
+                + "settings put global " + slotPlmnKey(0) + " '" + p0 + "' >/dev/null 2>&1\n"
+                + "settings put global " + slotPlmnKey(1) + " '" + p1 + "' >/dev/null 2>&1\n"
                 + "settings put global " + KEY_BLOCK_SLOT0 + " " + s0 + " >/dev/null 2>&1\n"
                 + "settings put global " + KEY_BLOCK_SLOT1 + " " + s1 + " >/dev/null 2>&1\n"
                 + buildLegacyMigrationSnippet(tag)
                 + "migrate_legacy_slot_snapshot 0\n"
                 + "migrate_legacy_slot_snapshot 1\n"
-                + "log_cb \"rules updated (slot0=" + s0 + ", slot1=" + s1 + ", exempt_cn=" + ex + ", mode=plmn_" + BLOCK_PLMN + ")\"\n";
+                + "log_cb \"rules updated (slot0=" + s0 + "[" + p0 + "], slot1=" + s1 + "[" + p1 + "], exempt_cn=" + ex + ", mode=plmn_" + BLOCK_PLMN + ")\"\n";
     }
 
     /**
@@ -185,6 +240,8 @@ public final class CellBlockConfig {
                 + "settings put global " + KEY_EXEMPT_CN + " 1 >/dev/null 2>&1\n"
                 + "settings put global " + KEY_BLOCK_SLOT0 + " 0 >/dev/null 2>&1\n"
                 + "settings put global " + KEY_BLOCK_SLOT1 + " 0 >/dev/null 2>&1\n"
+                + "settings delete global " + slotPlmnKey(0) + " >/dev/null 2>&1\n"
+                + "settings delete global " + slotPlmnKey(1) + " >/dev/null 2>&1\n"
                 + buildLegacyMigrationSnippet(tag)
                 + "migrate_legacy_slot_snapshot 0\n"
                 + "migrate_legacy_slot_snapshot 1\n"

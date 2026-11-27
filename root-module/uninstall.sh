@@ -42,6 +42,12 @@ perform_uninstall_restore() {
     settings delete global vowifix_cell_exempt_cn >/dev/null 2>&1
     settings delete global vowifix_modem_raf_slot0 >/dev/null 2>&1
     settings delete global vowifix_modem_raf_slot1 >/dev/null 2>&1
+    settings delete global vowifix_cell_block_plmn0 >/dev/null 2>&1
+    settings delete global vowifix_cell_block_plmn1 >/dev/null 2>&1
+    for k in vowifix_profile_att vowifix_profile_att_plmn vowifix_profile_att_name vowifix_profile_att_mbn; do
+        settings delete global "$k" >/dev/null 2>&1
+    done
+    rm -f "$DATA_DIR/carrier_profile.conf"
 
     for s in 0 1; do
         snap="$DATA_DIR/slot${s}_cell_orig.conf"

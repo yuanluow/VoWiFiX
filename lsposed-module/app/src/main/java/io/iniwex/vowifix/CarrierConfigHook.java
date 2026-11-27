@@ -1,5 +1,6 @@
 package io.iniwex.vowifix;
 
+import android.content.Context;
 import android.os.PersistableBundle;
 import android.text.TextUtils;
 
@@ -87,6 +88,10 @@ public final class CarrierConfigHook {
                 Object res = param.getResult();
                 if (res instanceof PersistableBundle) {
                     injectWfcKeys((PersistableBundle) res);
+                    // 运营商配置档（AT&T MVNO 名称 / 跨卡通话 / vodata）按 subId 命中注入
+                    if (param.args != null && param.args.length > 0 && param.args[0] instanceof Integer) {
+                        CarrierProfile.injectForSub(loaderContext(param.thisObject), (Integer) param.args[0], (PersistableBundle) res);
+                    }
                 }
             }
         };
@@ -144,6 +149,7 @@ public final class CarrierConfigHook {
                 // 使用占位确保 isEmpty() 为 false 后注入全部键
                 target.putBoolean("carrier_wfc_ims_available_bool", true);
                 injectWfcKeys(target);
+                CarrierProfile.inject(loaderContext(loader), phoneId, target);
                 if (isOplusLoader) {
                     XposedHelpers.setBooleanField(loader, "mShouldOverrideConfig", true);
                 }
@@ -151,6 +157,27 @@ public final class CarrierConfigHook {
         } catch (Throwable t) {
             XposedBridge.log(TAG + "applyToOverrideArray err: " + t);
         }
+    }
+
+    private static Context loaderContext(Object holder) {
+        if (holder == null) {
+            return null;
+        }
+        try {
+            Object c = XposedHelpers.getObjectField(holder, "mContext");
+            if (c instanceof Context) {
+                return (Context) c;
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            Object c = XposedHelpers.callMethod(holder, "getContext");
+            if (c instanceof Context) {
+                return (Context) c;
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
     }
 
     private static void hookCarrierConfigManager(XC_LoadPackage.LoadPackageParam lpparam) {
@@ -164,6 +191,13 @@ public final class CarrierConfigHook {
                 Object res = param.getResult();
                 if (res instanceof PersistableBundle) {
                     injectWfcKeys((PersistableBundle) res);
+                    if (param.args != null && param.args.length > 0 && param.args[0] instanceof Integer) {
+                        Context c = loaderContext(param.thisObject);
+                        int phoneId = CarrierProfile.phoneIdForSub((Integer) param.args[0]);
+                        if (c != null && phoneId >= 0) {
+                            CarrierProfile.inject(c, phoneId, (PersistableBundle) res);
+                        }
+                    }
                 }
             }
         };

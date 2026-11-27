@@ -2093,6 +2093,417 @@ static int qmi_trigger_modem_efs_refresh(refresh_slot_opt_t slot_opt, uint32_t c
     return (rc0 == 0 || rc1 == 0) ? 0 : -1;
 }
 
+/* ===================== QRTR / QMI PDC (0x24) 运营商 MBN 配置管理 ===================== */
+/*
+ * 高通 PDC (Persistent Device Configuration) 服务负责 mcfg_sw.mbn 的加载/选择/激活。
+ * 基带会在每次 SIM 加载时按 IIN/PLMN 自动匹配一份 MBN（例如 310280 卡 -> 美国 AT&T），
+ * 若某张 MVNO 卡需要的是另一份（例如允许漫游 VoWiFi 的墨西哥 AT&T），就必须在卡加载完成后
+ * 显式 set_selected + activate 把它压回去。所有报文走纯内核 QRTR，不打开 Diag 通道。
+ * 配置 ID 就是 MBN 文件的 SHA-1。
+ */
+#define QMI_PDC_SERVICE_ID 0x0024U
+#define QMI_PDC_MSG_GET_SELECTED 0x0022U
+#define QMI_PDC_MSG_SET_SELECTED 0x0023U
+#define QMI_PDC_MSG_LOAD 0x0026U
+#define QMI_PDC_MSG_ACTIVATE 0x0027U
+#define QMI_PDC_MSG_GET_INFO 0x0028U
+#define QMI_HDR_FLAG_IND 0x04U
+#define PDC_ID_LEN 20
+#define PDC_FRAME_LEN 900
+#define PDC_CFG_TYPE_SW 1U
+
+/* ---- 紧凑 SHA-1（仅用于计算 MBN 配置 ID） ---- */
+typedef struct {
+    uint32_t h[5];
+    uint64_t len;
+    uint8_t buf[64];
+    size_t buf_len;
+} sha1_ctx_t;
+
+static uint32_t sha1_rol(uint32_t v, int b) { return (v << b) | (v >> (32 - b)); }
+
+static void sha1_block(sha1_ctx_t *c, const uint8_t *p) {
+    uint32_t w[80];
+    for (int i = 0; i < 16; i++) {
+        w[i] = ((uint32_t)p[i * 4] << 24) | ((uint32_t)p[i * 4 + 1] << 16) |
+               ((uint32_t)p[i * 4 + 2] << 8) | (uint32_t)p[i * 4 + 3];
+    }
+    for (int i = 16; i < 80; i++) w[i] = sha1_rol(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+    uint32_t a = c->h[0], b = c->h[1], cc = c->h[2], d = c->h[3], e = c->h[4];
+    for (int i = 0; i < 80; i++) {
+        uint32_t f, k;
+        if (i < 20) { f = (b & cc) | (~b & d); k = 0x5A827999U; }
+        else if (i < 40) { f = b ^ cc ^ d; k = 0x6ED9EBA1U; }
+        else if (i < 60) { f = (b & cc) | (b & d) | (cc & d); k = 0x8F1BBCDCU; }
+        else { f = b ^ cc ^ d; k = 0xCA62C1D6U; }
+        uint32_t t = sha1_rol(a, 5) + f + e + k + w[i];
+        e = d; d = cc; cc = sha1_rol(b, 30); b = a; a = t;
+    }
+    c->h[0] += a; c->h[1] += b; c->h[2] += cc; c->h[3] += d; c->h[4] += e;
+}
+
+static void sha1_init(sha1_ctx_t *c) {
+    c->h[0] = 0x67452301U; c->h[1] = 0xEFCDAB89U; c->h[2] = 0x98BADCFEU;
+    c->h[3] = 0x10325476U; c->h[4] = 0xC3D2E1F0U;
+    c->len = 0; c->buf_len = 0;
+}
+
+static void sha1_update(sha1_ctx_t *c, const uint8_t *d, size_t n) {
+    c->len += n;
+    while (n > 0) {
+        size_t take = 64 - c->buf_len;
+        if (take > n) take = n;
+        memcpy(c->buf + c->buf_len, d, take);
+        c->buf_len += take; d += take; n -= take;
+        if (c->buf_len == 64) { sha1_block(c, c->buf); c->buf_len = 0; }
+    }
+}
+
+static void sha1_final(sha1_ctx_t *c, uint8_t out[20]) {
+    uint64_t bits = c->len * 8;
+    uint8_t pad = 0x80;
+    sha1_update(c, &pad, 1);
+    uint8_t z = 0;
+    while (c->buf_len != 56) sha1_update(c, &z, 1);
+    uint8_t lb[8];
+    for (int i = 0; i < 8; i++) lb[i] = (uint8_t)(bits >> (56 - 8 * i));
+    sha1_update(c, lb, 8);
+    for (int i = 0; i < 5; i++) {
+        out[i * 4] = (uint8_t)(c->h[i] >> 24); out[i * 4 + 1] = (uint8_t)(c->h[i] >> 16);
+        out[i * 4 + 2] = (uint8_t)(c->h[i] >> 8); out[i * 4 + 3] = (uint8_t)(c->h[i]);
+    }
+}
+
+static void pdc_id_to_hex(const uint8_t id[PDC_ID_LEN], char out[PDC_ID_LEN * 2 + 1]) {
+    for (int i = 0; i < PDC_ID_LEN; i++) snprintf(out + i * 2, 3, "%02x", id[i]);
+    out[PDC_ID_LEN * 2] = '\0';
+}
+
+static int pdc_hex_to_id(const char *hex, uint8_t id[PDC_ID_LEN]) {
+    if (!hex || strlen(hex) != PDC_ID_LEN * 2) return -1;
+    for (int i = 0; i < PDC_ID_LEN; i++) {
+        unsigned v;
+        if (sscanf(hex + i * 2, "%2x", &v) != 1) return -1;
+        id[i] = (uint8_t)v;
+    }
+    return 0;
+}
+
+static int pdc_file_sha1(const char *path, uint8_t id[PDC_ID_LEN], uint8_t **out_data, size_t *out_len) {
+    FILE *f = fopen(path, "rb");
+    if (!f) { fprintf(stderr, "open(%s): %s\n", path, strerror(errno)); return -1; }
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
+    long sz = ftell(f);
+    if (sz <= 0 || sz > 8 * 1024 * 1024) { fclose(f); fprintf(stderr, "bad mbn size %ld\n", sz); return -1; }
+    rewind(f);
+    uint8_t *d = (uint8_t *)malloc((size_t)sz);
+    if (!d) { fclose(f); return -1; }
+    if (fread(d, 1, (size_t)sz, f) != (size_t)sz) { fclose(f); free(d); return -1; }
+    fclose(f);
+    sha1_ctx_t c; sha1_init(&c); sha1_update(&c, d, (size_t)sz); sha1_final(&c, id);
+    if (out_data) *out_data = d; else free(d);
+    if (out_len) *out_len = (size_t)sz;
+    return 0;
+}
+
+/* ---- QRTR 报文收发 ---- */
+typedef struct {
+    int fd;
+    struct sockaddr_qrtr_uapi dst;
+    uint16_t txn;
+} pdc_client_t;
+
+static int pdc_open(pdc_client_t *c) {
+    memset(c, 0, sizeof(*c));
+    c->fd = socket(AF_QIPCRTR, SOCK_DGRAM, 0);
+    if (c->fd < 0) { fprintf(stderr, "socket(AF_QIPCRTR): %s\n", strerror(errno)); return -1; }
+    struct timeval tv = {3, 0};
+    setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    uint32_t node = 0, port = 0;
+    if (qrtr_lookup_service(c->fd, QMI_PDC_SERVICE_ID, &node, &port) != 0) {
+        fprintf(stderr, "QRTR service PDC(0x%x) not online\n", QMI_PDC_SERVICE_ID);
+        close(c->fd); c->fd = -1;
+        return -1;
+    }
+    c->dst.sq_family = AF_QIPCRTR; c->dst.sq_node = node; c->dst.sq_port = port;
+    c->txn = 1;
+    return 0;
+}
+
+static void pdc_close(pdc_client_t *c) { if (c->fd >= 0) close(c->fd); c->fd = -1; }
+
+static size_t pdc_put_u32(uint8_t *p, uint8_t type, uint32_t v) {
+    p[0] = type; p[1] = 4; p[2] = 0;
+    p[3] = (uint8_t)v; p[4] = (uint8_t)(v >> 8); p[5] = (uint8_t)(v >> 16); p[6] = (uint8_t)(v >> 24);
+    return 7;
+}
+
+/* TLV 0x01 of set_selected/get_info: config_type u32 + id_len u8 + id */
+static size_t pdc_put_type_id(uint8_t *p, const uint8_t id[PDC_ID_LEN]) {
+    uint16_t l = 4 + 1 + PDC_ID_LEN;
+    p[0] = 0x01; p[1] = (uint8_t)l; p[2] = (uint8_t)(l >> 8);
+    p[3] = PDC_CFG_TYPE_SW; p[4] = 0; p[5] = 0; p[6] = 0;
+    p[7] = PDC_ID_LEN;
+    memcpy(p + 8, id, PDC_ID_LEN);
+    return 3 + l;
+}
+
+static int pdc_send(pdc_client_t *c, uint16_t msg, const uint8_t *body, size_t blen, uint16_t *out_txn) {
+    uint8_t buf[2048];
+    if (blen + sizeof(struct qmi_msg_hdr) > sizeof(buf)) return -1;
+    struct qmi_msg_hdr *h = (struct qmi_msg_hdr *)buf;
+    h->flags = QMI_HDR_FLAG_REQ; h->txn_id = c->txn; h->msg_id = msg; h->msg_len = (uint16_t)blen;
+    memcpy(buf + sizeof(*h), body, blen);
+    if (out_txn) *out_txn = c->txn;
+    c->txn++;
+    if (sendto(c->fd, buf, sizeof(*h) + blen, 0, (const struct sockaddr *)&c->dst, sizeof(c->dst)) < 0) {
+        fprintf(stderr, "PDC msg 0x%04x sendto: %s\n", msg, strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+static long pdc_now_ms(void) {
+    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec * 1000L + t.tv_nsec / 1000000L;
+}
+
+/* 等待指定 flags/msg（响应需 txn 匹配；指示仅匹配 msg）；返回报文长度，超时 -1 */
+static int pdc_wait(pdc_client_t *c, uint8_t flags, uint16_t msg, uint16_t txn,
+                    uint8_t *buf, size_t cap, int timeout_ms) {
+    long end = pdc_now_ms() + timeout_ms;
+    for (;;) {
+        long left = end - pdc_now_ms();
+        if (left <= 0) return -1;
+        struct pollfd p = {c->fd, POLLIN, 0};
+        if (poll(&p, 1, (int)left) <= 0) return -1;
+        struct sockaddr_qrtr_uapi from; socklen_t fl = sizeof(from);
+        ssize_t n = recvfrom(c->fd, buf, cap, 0, (struct sockaddr *)&from, &fl);
+        if (n < (ssize_t)sizeof(struct qmi_msg_hdr)) continue;
+        if (from.sq_port == QRTR_PORT_CTRL) continue;
+        const struct qmi_msg_hdr *h = (const struct qmi_msg_hdr *)buf;
+        if (h->flags != flags || h->msg_id != msg) continue;
+        if (flags == QMI_HDR_FLAG_RESP && h->txn_id != txn) continue;
+        if (sizeof(*h) + (size_t)h->msg_len > (size_t)n) continue;
+        return (int)n;
+    }
+}
+
+static int pdc_find_tlv(const uint8_t *buf, size_t len, uint8_t type, const uint8_t **val, uint16_t *vlen) {
+    const struct qmi_msg_hdr *h = (const struct qmi_msg_hdr *)buf;
+    size_t off = sizeof(*h), end = off + h->msg_len;
+    if (end > len) return -1;
+    while (off + 3 <= end) {
+        uint8_t t = buf[off];
+        uint16_t l = (uint16_t)(buf[off + 1] | ((uint16_t)buf[off + 2] << 8));
+        off += 3;
+        if (off + l > end) return -1;
+        if (t == type) { *val = buf + off; *vlen = l; return 0; }
+        off += l;
+    }
+    return -1;
+}
+
+/* 响应 TLV 0x02：u16 result + u16 error；返回 error（0=成功），解析失败 -1 */
+static int pdc_resp_error(const uint8_t *buf, size_t len) {
+    const uint8_t *v; uint16_t vl;
+    if (pdc_find_tlv(buf, len, 0x02, &v, &vl) != 0 || vl < 4) return -1;
+    uint16_t res = (uint16_t)(v[0] | (v[1] << 8)), err = (uint16_t)(v[2] | (v[3] << 8));
+    return (res == 0 && err == 0) ? 0 : (int)(err ? err : 0xffff);
+}
+
+/* 指示 TLV 0x01：u16 error */
+static int pdc_ind_error(const uint8_t *buf, size_t len) {
+    const uint8_t *v; uint16_t vl;
+    if (pdc_find_tlv(buf, len, 0x01, &v, &vl) != 0 || vl < 2) return -1;
+    return (int)(v[0] | (v[1] << 8));
+}
+
+/* 请求 + 等响应；返回响应 error 码（0 成功），通信失败 -1 */
+static int pdc_req(pdc_client_t *c, uint16_t msg, const uint8_t *body, size_t blen, uint8_t *rsp, size_t cap, int *rsp_len) {
+    uint16_t txn;
+    if (pdc_send(c, msg, body, blen, &txn) != 0) return -1;
+    int n = pdc_wait(c, QMI_HDR_FLAG_RESP, msg, txn, rsp, cap, 3000);
+    if (n < 0) { fprintf(stderr, "PDC msg 0x%04x: no response\n", msg); return -1; }
+    if (rsp_len) *rsp_len = n;
+    return pdc_resp_error(rsp, (size_t)n);
+}
+
+/* 查询当前为指定订阅选中的 SW 配置；返回 0 并填 id，1=未选择任何配置，-1=失败 */
+static int pdc_get_selected(pdc_client_t *c, uint32_t sub, uint8_t id[PDC_ID_LEN]) {
+    uint8_t body[32], rsp[512];
+    size_t n = 0;
+    n += pdc_put_u32(body + n, 0x01, PDC_CFG_TYPE_SW);
+    n += pdc_put_u32(body + n, 0x10, 0x0a);
+    n += pdc_put_u32(body + n, 0x11, sub);
+    int e = pdc_req(c, QMI_PDC_MSG_GET_SELECTED, body, n, rsp, sizeof(rsp), NULL);
+    if (e != 0) { fprintf(stderr, "PDC get_selected rejected err=%d\n", e); return -1; }
+    int in = pdc_wait(c, QMI_HDR_FLAG_IND, QMI_PDC_MSG_GET_SELECTED, 0, rsp, sizeof(rsp), 3000);
+    if (in < 0) { fprintf(stderr, "PDC get_selected: no indication\n"); return -1; }
+    int ie = pdc_ind_error(rsp, (size_t)in);
+    const uint8_t *v; uint16_t vl;
+    if (pdc_find_tlv(rsp, (size_t)in, 0x11, &v, &vl) == 0 && vl >= 1 + PDC_ID_LEN && v[0] == PDC_ID_LEN) {
+        memcpy(id, v + 1, PDC_ID_LEN);
+        return 0;
+    }
+    return ie == 0 ? 1 : 1;
+}
+
+/* 配置是否已存在于基带；返回 1=存在 0=不存在 -1=失败 */
+static int pdc_config_present(pdc_client_t *c, const uint8_t id[PDC_ID_LEN]) {
+    uint8_t body[64], rsp[512];
+    size_t n = 0;
+    n += pdc_put_type_id(body + n, id);
+    n += pdc_put_u32(body + n, 0x10, 0x06);
+    int e = pdc_req(c, QMI_PDC_MSG_GET_INFO, body, n, rsp, sizeof(rsp), NULL);
+    if (e != 0) { fprintf(stderr, "PDC get_config_info rejected err=%d\n", e); return -1; }
+    int in = pdc_wait(c, QMI_HDR_FLAG_IND, QMI_PDC_MSG_GET_INFO, 0, rsp, sizeof(rsp), 3000);
+    if (in < 0) return -1;
+    return pdc_ind_error(rsp, (size_t)in) == 0 ? 1 : 0;
+}
+
+static int pdc_set_selected(pdc_client_t *c, const uint8_t id[PDC_ID_LEN], uint32_t sub) {
+    uint8_t body[64], rsp[512];
+    size_t n = 0;
+    n += pdc_put_type_id(body + n, id);
+    n += pdc_put_u32(body + n, 0x10, 0x07);
+    n += pdc_put_u32(body + n, 0x11, sub);
+    int e = pdc_req(c, QMI_PDC_MSG_SET_SELECTED, body, n, rsp, sizeof(rsp), NULL);
+    if (e != 0) { fprintf(stderr, "PDC set_selected rejected err=%d\n", e); return -1; }
+    /* 顺手收掉随后的指示，避免干扰后续等待 */
+    pdc_wait(c, QMI_HDR_FLAG_IND, QMI_PDC_MSG_SET_SELECTED, 0, rsp, sizeof(rsp), 1500);
+    return 0;
+}
+
+/* 激活所选配置：基带会重启一次（信号短暂丢失约 30-60 秒） */
+static int pdc_activate(pdc_client_t *c, uint32_t sub) {
+    uint8_t body[32], rsp[512];
+    size_t n = 0;
+    n += pdc_put_u32(body + n, 0x01, PDC_CFG_TYPE_SW);
+    n += pdc_put_u32(body + n, 0x10, 0x09);
+    n += pdc_put_u32(body + n, 0x12, sub);
+    int e = pdc_req(c, QMI_PDC_MSG_ACTIVATE, body, n, rsp, sizeof(rsp), NULL);
+    if (e != 0) { fprintf(stderr, "PDC activate rejected err=%d\n", e); return -1; }
+    return 0;
+}
+
+/* 分帧加载 MBN 文件到基带（已存在则跳过）；返回 0 成功 */
+static int pdc_load(pdc_client_t *c, const uint8_t id[PDC_ID_LEN], const uint8_t *data, size_t len) {
+    int present = pdc_config_present(c, id);
+    if (present == 1) { printf("MBN_LOAD already_present=1\n"); return 0; }
+    uint8_t body[3 + 4 + 1 + PDC_ID_LEN + 4 + 2 + PDC_FRAME_LEN], rsp[512];
+    size_t off = 0;
+    int frames = 0;
+    while (off < len) {
+        size_t fl = len - off; if (fl > PDC_FRAME_LEN) fl = PDC_FRAME_LEN;
+        uint16_t tl = (uint16_t)(4 + 1 + PDC_ID_LEN + 4 + 2 + fl);
+        uint8_t *p = body;
+        p[0] = 0x01; p[1] = (uint8_t)tl; p[2] = (uint8_t)(tl >> 8); p += 3;
+        p[0] = PDC_CFG_TYPE_SW; p[1] = 0; p[2] = 0; p[3] = 0; p += 4;
+        *p++ = PDC_ID_LEN; memcpy(p, id, PDC_ID_LEN); p += PDC_ID_LEN;
+        p[0] = (uint8_t)len; p[1] = (uint8_t)(len >> 8); p[2] = (uint8_t)(len >> 16); p[3] = (uint8_t)(len >> 24); p += 4;
+        p[0] = (uint8_t)fl; p[1] = (uint8_t)(fl >> 8); p += 2;
+        memcpy(p, data + off, fl);
+        int e = pdc_req(c, QMI_PDC_MSG_LOAD, body, 3 + tl, rsp, sizeof(rsp), NULL);
+        if (e != 0) { fprintf(stderr, "PDC load frame %d rejected err=%d\n", frames, e); return -1; }
+        /* 每帧之后基带回一条 0x26 指示（含剩余字节数），不阻塞太久 */
+        pdc_wait(c, QMI_HDR_FLAG_IND, QMI_PDC_MSG_LOAD, 0, rsp, sizeof(rsp), 700);
+        off += fl; frames++;
+    }
+    usleep(300 * 1000);
+    present = pdc_config_present(c, id);
+    printf("MBN_LOAD frames=%d size=%zu present=%d\n", frames, len, present);
+    return present == 1 ? 0 : -1;
+}
+
+static int pdc_parse_sub(const char *arg, uint32_t *sub) {
+    if (!arg || strcmp(arg, "slot0") == 0) { *sub = QMI_SUBS_PRIMARY; return 0; }
+    if (strcmp(arg, "slot1") == 0) { *sub = QMI_SUBS_SECONDARY; return 0; }
+    return -1;
+}
+
+/*
+ * mbn selected [slot0|slot1]        -> MBN_SELECTED sub=N id=<sha1|none>
+ * mbn info <id>                     -> MBN_INFO id=<id> present=0|1
+ * mbn load <file>                   -> 加载（不选择）
+ * mbn select <id> [slot]            -> 设为该订阅的选中配置（不激活）
+ * mbn activate [slot]               -> 激活（基带重启）
+ * mbn ensure <file> [slot]          -> 若当前选中 != 文件 ID：加载(若缺) + 选择 + 激活；
+ *                                      输出 MBN_ENSURE already_active=1 或 MBN_ENSURE activated=1
+ */
+static int pdc_cli(int argc, const char **argv) {
+    if (argc < 1) {
+        fprintf(stderr, "Usage: mbn selected [slot]|info <id>|load <file>|select <id> [slot]|activate [slot]|ensure <file> [slot]\n");
+        return 2;
+    }
+    const char *sub_cmd = argv[0];
+    pdc_client_t c;
+    if (pdc_open(&c) != 0) return 1;
+    int rc = 1;
+    uint8_t id[PDC_ID_LEN], cur[PDC_ID_LEN];
+    char hex[PDC_ID_LEN * 2 + 1];
+    uint32_t sub = QMI_SUBS_PRIMARY;
+
+    if (strcmp(sub_cmd, "selected") == 0) {
+        if (pdc_parse_sub(argc >= 2 ? argv[1] : NULL, &sub) != 0) goto usage;
+        int r = pdc_get_selected(&c, sub, cur);
+        if (r < 0) goto out;
+        if (r == 0) { pdc_id_to_hex(cur, hex); printf("MBN_SELECTED sub=%u id=%s\n", sub, hex); }
+        else printf("MBN_SELECTED sub=%u id=none\n", sub);
+        rc = 0;
+    } else if (strcmp(sub_cmd, "info") == 0 && argc >= 2) {
+        if (pdc_hex_to_id(argv[1], id) != 0) goto usage;
+        int p = pdc_config_present(&c, id);
+        if (p < 0) goto out;
+        printf("MBN_INFO id=%s present=%d\n", argv[1], p);
+        rc = 0;
+    } else if (strcmp(sub_cmd, "load") == 0 && argc >= 2) {
+        uint8_t *data = NULL; size_t dlen = 0;
+        if (pdc_file_sha1(argv[1], id, &data, &dlen) != 0) goto out;
+        pdc_id_to_hex(id, hex); printf("MBN_ID %s\n", hex);
+        rc = pdc_load(&c, id, data, dlen) == 0 ? 0 : 1;
+        free(data);
+    } else if (strcmp(sub_cmd, "select") == 0 && argc >= 2) {
+        if (pdc_hex_to_id(argv[1], id) != 0) goto usage;
+        if (pdc_parse_sub(argc >= 3 ? argv[2] : NULL, &sub) != 0) goto usage;
+        if (pdc_set_selected(&c, id, sub) != 0) goto out;
+        printf("MBN_SELECT_OK sub=%u id=%s\n", sub, argv[1]);
+        rc = 0;
+    } else if (strcmp(sub_cmd, "activate") == 0) {
+        if (pdc_parse_sub(argc >= 2 ? argv[1] : NULL, &sub) != 0) goto usage;
+        if (pdc_activate(&c, sub) != 0) goto out;
+        printf("MBN_ACTIVATE_OK sub=%u\n", sub);
+        rc = 0;
+    } else if (strcmp(sub_cmd, "ensure") == 0 && argc >= 2) {
+        if (pdc_parse_sub(argc >= 3 ? argv[2] : NULL, &sub) != 0) goto usage;
+        uint8_t *data = NULL; size_t dlen = 0;
+        if (pdc_file_sha1(argv[1], id, &data, &dlen) != 0) goto out;
+        pdc_id_to_hex(id, hex);
+        int r = pdc_get_selected(&c, sub, cur);
+        if (r < 0) { free(data); goto out; }
+        if (r == 0 && memcmp(cur, id, PDC_ID_LEN) == 0) {
+            printf("MBN_ENSURE sub=%u id=%s already_active=1\n", sub, hex);
+            free(data); rc = 0; goto out;
+        }
+        if (r == 0) { char ch[PDC_ID_LEN * 2 + 1]; pdc_id_to_hex(cur, ch); printf("MBN_CURRENT sub=%u id=%s\n", sub, ch); }
+        if (pdc_load(&c, id, data, dlen) != 0) { free(data); rc = 3; goto out; }
+        free(data);
+        if (pdc_set_selected(&c, id, sub) != 0) { rc = 3; goto out; }
+        if (pdc_activate(&c, sub) != 0) { rc = 3; goto out; }
+        printf("MBN_ENSURE sub=%u id=%s activated=1\n", sub, hex);
+        rc = 0;
+    } else {
+        goto usage;
+    }
+    goto out;
+usage:
+    fprintf(stderr, "Usage: mbn selected [slot]|info <id>|load <file>|select <id> [slot]|activate [slot]|ensure <file> [slot]\n");
+    rc = 2;
+out:
+    pdc_close(&c);
+    return rc;
+}
+
 /* ===================== QRTR / QMI NAS 只读蜂窝状态核验 ===================== */
 
 /* 构造 QMI_NAS_BIND_SUBSCRIPTION_REQ_MSG_V01 (0x00AF) 请求报文，兼容 4 字节与 1 字节 TLV 0x01 */
@@ -3136,7 +3547,9 @@ int main(int argc, char **argv) {
                 "Usage: %s [--ils-only] [--no-lock] [--remote|--local] "
                 "[--backend=auto|diagchar|diag-router|libdiag|none] [--backup-dir <dir>] "
                 "detect|probe|status [slot0|slot1|all]|patch [slot0|slot1|all]|restore [slot0|slot1|all]|"
-                "refresh [slot0|slot1|all] [cfg act]|cell-status [slot0|slot1|all]|stat <efs_path>|read <efs_path> <local_out>|--self-test\n",
+                "refresh [slot0|slot1|all] [cfg act]|cell-status [slot0|slot1|all]|"
+                "mbn selected [slot]|info <id>|load <file>|select <id> [slot]|activate [slot]|ensure <file> [slot]|"
+                "stat <efs_path>|read <efs_path> <local_out>|--self-test\n",
                 argv[0]);
         return 2;
     }
@@ -3200,6 +3613,13 @@ int main(int argc, char **argv) {
         int rrc = (qmi_trigger_modem_efs_refresh(slot_opt, cfg, act) == 0) ? 0 : 1;
         if (lock_fd >= 0) close(lock_fd);
         return rrc;
+    }
+
+    /* mbn 子命令：PDC 运营商配置查询/加载/选择/激活，同样走纯内核 QRTR */
+    if (strcmp(cmd, "mbn") == 0) {
+        int mrc = pdc_cli(pos_argc - 1, pos_args + 1);
+        if (lock_fd >= 0) close(lock_fd);
+        return mrc;
     }
 
     const ini_patch_entry_t *entries = ils_only ? ILS_ONLY_PATCHES : UNIVERSAL_PATCHES;
