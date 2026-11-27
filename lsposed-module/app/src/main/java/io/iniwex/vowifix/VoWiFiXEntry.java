@@ -75,6 +75,11 @@ public class VoWiFiXEntry implements IXposedHookLoadPackage {
             } catch (Throwable t) {
                 XposedBridge.log(TAG + "CellBlockHook failed in " + lpparam.packageName + ": " + t);
             }
+            try {
+                EsimSwitchHook.init(lpparam);
+            } catch (Throwable t) {
+                XposedBridge.log(TAG + "EsimSwitchHook failed in " + lpparam.packageName + ": " + t);
+            }
         }
 
         try {
