@@ -346,12 +346,41 @@ profile_reset_slot_state() {
     eval "PT_MBN_NEXT_$1=0; PT_MBN_ACT_$1=0; PT_UNREG_$1=0; PT_KICK_N_$1=0; PT_KICK_NEXT_$1=0"
 }
 
+# 切卡处理前置：命中配置档的卡若基带配置不对，先切 MBN（基带重启），EFS 合并与刷新留给重启后的下一轮切卡处理，
+# 这样一次切卡只经历「基带重启 + 一次刷新」两次短暂断网，而不是「刷新 + 重启 + 刷新」三次。返回 0 = 已下发激活。
+profile_pre_swap() {
+    load_carrier_profile || return 1
+    [ "$P_ENABLED" = "1" ] && [ "$P_MBN" = "1" ] || return 1
+    for s in 0 1; do
+        profile_slot_match "$s" || continue
+        eval "act=\$PT_MBN_ACT_$s"
+        [ "${act:-0}" -ge 3 ] && continue
+        is_call_active && continue
+        profile_mbn_active "$s" && continue
+        profile_mbn_ensure "$s" "sim_hot_swap"; prc=$?
+        now="$(date +%s)"
+        if [ "$prc" -eq 0 ]; then
+            eval "PT_MBN_ACT_$s=$((act + 1)); PT_MBN_NEXT_$s=$((now + 300))"
+            LAST_REFRESH_TS="$now"
+            return 0
+        fi
+    done
+    return 1
+}
+
+PT_SIM_NUM=""
 profile_tick() {
     now="$(date +%s)"
-    key="$(getprop gsm.sim.state)|$(getprop gsm.sim.operator.numeric)"
+    numkey="$(getprop gsm.sim.operator.numeric)"
+    key="$(getprop gsm.sim.state)|$numkey"
     if [ "$key" != "$PT_SIM_KEY" ]; then
         PT_SIM_KEY="$key"; PT_SIM_CHANGED_TS="$now"
-        profile_reset_slot_state 0; profile_reset_slot_state 1
+        for s in 0 1; do eval "PT_UNREG_$s=0; PT_KICK_N_$s=0; PT_KICK_NEXT_$s=0"; done
+        # 只有换了卡（PLMN 变化）才重置 MBN 激活计数；基带重启/刷新只改 state 不改 PLMN，计数保留以免无限重试
+        if [ "$numkey" != "$PT_SIM_NUM" ]; then
+            PT_SIM_NUM="$numkey"
+            for s in 0 1; do eval "PT_MBN_NEXT_$s=0; PT_MBN_ACT_$s=0"; done
+        fi
         return 0
     fi
     load_carrier_profile || return 0
@@ -679,6 +708,13 @@ while true; do
         fi
 
         if is_sim_settled; then
+            if [ ! -f "$DISABLED_FLAG" ] && profile_pre_swap; then
+                # 基带正在按配置档重启：等它真正掉线，再让下一轮切卡处理在重启完成后做唯一一次 EFS 合并 + 刷新
+                sleep 25
+                PREV_SIG="$(get_sim_sig)"
+                SAW_CHANGE=1
+                continue
+            fi
             apply_patch_and_refresh "sim_hot_swap"
             PREV_SIG="$(get_sim_sig)"
             SAW_CHANGE=0

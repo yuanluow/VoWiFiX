@@ -20,6 +20,12 @@ VoWiFiX 将 **Root 基带 EFS 层工具**（`vowifix-efs` + 切卡自动守护�
 - **单卡禁蜂窝纯 VoWiFi（零蜂窝驻网）**
   - 按物理卡槽独立开启「禁蜂窝纯 VoWiFi」，通过进程内非持久化手动锁定空网 PLMN `00101` 与自动选网防回退拦截实现 WWAN 零蜂窝驻网（保留完整 `3GPP/4G/5G` 基带与 VoWiFi 正常呼出能力，避免纯 3GPP2 降级引起的高通 VoWiFi 拨号拒呼）；
   - 默认自动豁免国内 `MCC=460` 卡（不误扰用户自主选网，通话挂断后自动补同步），并在对外状态栏/信号出口净化显示空信号与无服务状态；卸载模块时由 `uninstall.sh` 自动恢复自动选网并清理残留配置。
+  - `v1.1.0` 起规则可**绑定到具体 SIM PLMN**（控制台「仅限当前这张卡」）：同一卡槽切到其他 eSIM 配置时自动放行蜂窝，切回绑定卡再锁；SIM 重载中间态（切卡 / MCFG 刷新 / 基带重启）不再先解锁再重锁，并每 20 秒复核补锁，杜绝基带趁解锁窗口驻留真实漫游网导致 IMS 4002 放弃注册。
+- **AT&T 网络 MVNO 配置档（RedPocket 等 `310280` 卡，`v1.1.0` 新增）**
+  - `CarrierProfile` 在 `com.android.phone` 进程内按 subId 命中注入：运营商名覆盖（默认 `AT&T WiFi`）、`carrier_cross_sim_ims_available_bool` 跨卡 Wi-Fi 通话（无 Wi-Fi 时借另一张卡流量注册 ePDG）、ColorOS 专有 `carrier_oplus_vodata_trigger_reason`，并自动打开用户级跨卡开关；
+  - `vowifix-efs mbn selected|info|load|select|activate|ensure`：通过纯内核 QRTR 访问高通 PDC (`0x24`) 服务，配置 ID 即 MBN 文件 SHA-1；随模块分发墨西哥 AT&T `mcfg_sw.mbn`（允许漫游 VoWiFi），守护在 SIM 稳定后把基带从自动匹配的美国 AT&T 配置切回并保持（切卡时先切 MBN 再做 EFS 合并，一次切卡只经历「基带重启 + 一次刷新」）；
+  - IMS 看门狗：Wi-Fi 通话开关开启、蜂窝已锁/仅 IWLAN 却持续 45 秒未注册时 `cmd phone ims disable/enable` 重启 IMS（不碰 SIM，退避 30s→30min，每第 3 次改用 MCFG 刷新）；
+  - 控制台新增配置档卡片（启用 / MBN 保持 / 当前基带配置 / 立即重新应用），配置持久化于 `/data/adb/vowifix/carrier_profile.conf`。
 - **轻量原生控制台与快捷磁贴（`~100 KB`）**
   - 纯 Java 17 + Android 原生 View 零三方库实现，支持系统浅色/深色主题自适应与 Edge-to-Edge 安全区适配；
   - 内置框架激活自检、后台守护开关、每卡独立「禁蜂窝纯 VoWiFi」开关与一键恢复全部蜂窝、双卡与 EFS 状态诊断（支持 AOSP 跨 ROM 通用 IMS 探测，兼容魅族 Flyme、小米 HyperOS 等非 ColorOS 机型，并细分无蜂窝驻网三态漫游显示）、一键热适配（含 `6s` 落盘倒计时）、原始备份一键还原、系统 `RadioInfo` 直达、控制中心快捷磁贴与桌面图标隐藏/恢复；
