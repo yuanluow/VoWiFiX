@@ -659,10 +659,18 @@ done
 # 3. 遵循防 MHI/MCFG 竞态规程：确认基带就绪后再安静等待 15 秒
 sleep 15
 
-if [ ! -f "$DISABLED_FLAG" ]; then
-    apply_patch_and_refresh "boot"
-else
+# 同一次开机内守护被重启（控制台/热更新）时不要再做全量 EFS 合并 + 双卡刷新，否则两张卡都会被踢下网一次
+BOOT_MARK="$DATA_DIR/.boot_done"
+CUR_BOOT_ID="$(cat /proc/sys/kernel/random/boot_id 2>/dev/null)"
+if [ -f "$DISABLED_FLAG" ]; then
     log_msg "INFO: watcher paused via watcher.disabled, skipping boot auto-patch"
+elif [ -n "$CUR_BOOT_ID" ] && [ "$(cat "$BOOT_MARK" 2>/dev/null)" = "$CUR_BOOT_ID" ]; then
+    log_msg "INFO: [restart] watcher restarted within the same boot, boot patch already done; syncing rules only"
+    sync_cell_block_rules "restart"
+    sync_carrier_profile "restart"
+else
+    apply_patch_and_refresh "boot"
+    [ -n "$CUR_BOOT_ID" ] && printf '%s' "$CUR_BOOT_ID" > "$BOOT_MARK"
 fi
 
 PREV_SIG="$(get_sim_sig)"
