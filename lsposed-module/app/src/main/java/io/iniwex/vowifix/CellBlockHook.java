@@ -34,7 +34,7 @@ public final class CellBlockHook {
     private static final long LOCK_DEBOUNCE_MS = 65_000L;
     private static final long SELF_AUTO_RESTORE_WINDOW_MS = 5_000L;
     private static final long CALL_IDLE_RESYNC_POLL_MS = 5_000L;
-    private static final long GUARD_PERIOD_MS = 20_000L;
+    private static final long GUARD_PERIOD_MS = 10_000L;
 
     private static final Object STATE_LOCK = new Object();
     private static final AtomicBoolean OBSERVER_REGISTERED = new AtomicBoolean(false);
@@ -1033,7 +1033,7 @@ public final class CellBlockHook {
     }
 
     /**
-     * 周期守护：规则开启期间每 20 秒复核一次，补上基带重启/刷新后系统不再上报 ServiceState 变化而漏锁的情况。
+     * 周期守护：规则开启期间每 10 秒复核一次，补上基带重启/刷新后系统不再上报 ServiceState 变化而漏锁的情况。
      */
     private static void startPeriodicGuard(final ClassLoader cl) {
         if (!GUARD_STARTED.compareAndSet(false, true)) {

@@ -361,7 +361,6 @@ profile_pre_swap() {
         now="$(date +%s)"
         if [ "$prc" -eq 0 ]; then
             eval "PT_MBN_ACT_$s=$((act + 1)); PT_MBN_NEXT_$s=$((now + 300))"
-            LAST_REFRESH_TS="$now"
             return 0
         fi
     done
@@ -709,11 +708,11 @@ while true; do
 
         if is_sim_settled; then
             if [ ! -f "$DISABLED_FLAG" ] && profile_pre_swap; then
-                # 基带正在按配置档重启：等它真正掉线，再让下一轮切卡处理在重启完成后做唯一一次 EFS 合并 + 刷新
-                sleep 25
-                PREV_SIG="$(get_sim_sig)"
-                SAW_CHANGE=1
-                continue
+                # PDC 激活会立刻把新 MBN 的 EFS 项写入，但基带真正重启往往滞后 30-50 秒。
+                # 不等它：马上在新 EFS 上做合并，并用 QMI 刷新把「重载 SIM + 应用新 MBN」合成同一次中断，
+                # 整体从 SIM 加载到 Wi-Fi 通话恢复约 30 秒。
+                sleep 2
+                log_msg "INFO: [sim_hot_swap] profile MBN activated, merging EFS on the new config right away"
             fi
             apply_patch_and_refresh "sim_hot_swap"
             PREV_SIG="$(get_sim_sig)"
