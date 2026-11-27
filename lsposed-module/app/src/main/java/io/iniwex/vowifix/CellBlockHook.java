@@ -60,6 +60,25 @@ public final class CellBlockHook {
         }
         hookNetworkSelectionControl(lpparam.classLoader);
         hookSignalAndDisplaySanitizer(lpparam.classLoader);
+        // 不依赖首次 ServiceState 回调：进程起来后主动注册观察者并启动周期守护（Phone 对象就绪前每 5 秒重试）
+        final ClassLoader cl = lpparam.classLoader;
+        MAIN_HANDLER.postDelayed(new Runnable() {
+            int tries = 0;
+            @Override
+            public void run() {
+                if (OBSERVER_REGISTERED.get()) {
+                    return;
+                }
+                Object phone = getPhoneBySlot(cl, 0);
+                Context ctx = safeGetContext(phone);
+                if (ctx != null) {
+                    ensureObserverAndReportRaf(ctx, 0, safeGetModemRaf(phone));
+                }
+                if (!OBSERVER_REGISTERED.get() && ++tries < 60) {
+                    MAIN_HANDLER.postDelayed(this, 5_000L);
+                }
+            }
+        }, 5_000L);
     }
 
     /**
