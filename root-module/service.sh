@@ -486,6 +486,9 @@ LAST_REFRESH_TS=0
 # 串行执行：等通话空闲 -> 持 shared flock -> 合并 EFS + 校准 siminfo + 同步禁蜂窝规则 -> 有写入则严格等 6s 落盘 -> QRTR 热刷新 -> 静候 20s 安全窗口
 apply_patch_and_refresh() {
     reason="$1"
+    # $2 = 本次只处理的卡槽（slot0|slot1|all，默认 all）。切卡时只动发生变化的那张卡：
+    # 另一张卡的 EFS 不写、也不刷新，避免卡 1 换 eSIM 时把卡 2 一起踢下网。
+    PATCH_SCOPE="${2:-all}"
 
     wait_call=0
     while is_call_active && [ "$wait_call" -lt 360 ]; do
@@ -523,8 +526,8 @@ apply_patch_and_refresh() {
             sleep 1
         done
 
-        log_msg "INFO: [$reason] running vowifix-efs patch all (backend=$DIAG_BACKEND, bb=$(getprop gsm.version.baseband), sim=$(getprop gsm.sim.state), op=$(getprop gsm.sim.operator.numeric))"
-        OUT=$("$BIN" patch all --no-lock --backup-dir "$DATA_DIR" 2>&1)
+        log_msg "INFO: [$reason] running vowifix-efs patch $PATCH_SCOPE (backend=$DIAG_BACKEND, bb=$(getprop gsm.version.baseband), sim=$(getprop gsm.sim.state), op=$(getprop gsm.sim.operator.numeric))"
+        OUT=$("$BIN" patch "$PATCH_SCOPE" --no-lock --backup-dir "$DATA_DIR" 2>&1)
         RC=$?
         log_msg "RC=$RC | $(echo "$OUT" | tr '\n' '; ')"
 
@@ -540,10 +543,16 @@ apply_patch_and_refresh() {
             CHG_S1=0
             printf '%s\n' "$OUT" | grep -qE "(/efsprofiles/overideconfig|/nv/item_files/ims/qp_ims_service_enablement_config|/data/iwlan_s2b_config\.xml) ->" && CHG_S0=1
             printf '%s\n' "$OUT" | grep -q "_Subscription01 ->" && CHG_S1=1
+            # 只刷新本次处理范围内的卡槽
+            [ "$PATCH_SCOPE" = "slot0" ] && CHG_S1=0
+            [ "$PATCH_SCOPE" = "slot1" ] && CHG_S0=0
             if [ "$CHG_S0" -eq 1 ] && [ "$CHG_S1" -eq 0 ]; then
                 REFRESH_TARGET="slot0"
             elif [ "$CHG_S0" -eq 0 ] && [ "$CHG_S1" -eq 1 ]; then
                 REFRESH_TARGET="slot1"
+            elif [ "$CHG_S0" -eq 0 ] && [ "$CHG_S1" -eq 0 ]; then
+                log_msg "INFO: [$reason] EFS changed outside scope $PATCH_SCOPE, refresh skipped"
+                exit 0
             else
                 REFRESH_TARGET="all"
             fi
@@ -661,6 +670,18 @@ SAW_CHANGE=0
 WAS_DISABLED=0
 [ -f "$DISABLED_FLAG" ] && WAS_DISABLED=1
 
+# 按卡槽记录上次处理完成时的签名，用来判断这次切卡只涉及哪一张卡
+get_slot_sig() { echo "$(slot_prop gsm.sim.state "$1")|$(slot_prop gsm.sim.operator.numeric "$1")|$(slot_prop gsm.sim.operator.iso-country "$1")"; }
+DONE_S0="$(get_slot_sig 0)"; DONE_S1="$(get_slot_sig 1)"
+swap_scope() {
+    c0=0; c1=0
+    [ "$(get_slot_sig 0)" != "$DONE_S0" ] && c0=1
+    [ "$(get_slot_sig 1)" != "$DONE_S1" ] && c1=1
+    if [ "$c0" -eq 1 ] && [ "$c1" -eq 0 ]; then echo slot0
+    elif [ "$c0" -eq 0 ] && [ "$c1" -eq 1 ]; then echo slot1
+    else echo all; fi
+}
+
 # 4. 常驻后台监听热切卡/切换运营商（低功耗每 3 秒仅读内存属性）
 while true; do
     if [ -f "$MODDIR/disable" ] || [ -f "$MODDIR/remove" ] || [ ! -x "$BIN" ]; then
@@ -714,8 +735,10 @@ while true; do
                 sleep 2
                 log_msg "INFO: [sim_hot_swap] profile MBN activated, merging EFS on the new config right away"
             fi
-            apply_patch_and_refresh "sim_hot_swap"
+            SCOPE="$(swap_scope)"
+            apply_patch_and_refresh "sim_hot_swap" "$SCOPE"
             PREV_SIG="$(get_sim_sig)"
+            DONE_S0="$(get_slot_sig 0)"; DONE_S1="$(get_slot_sig 1)"
             SAW_CHANGE=0
         fi
     fi

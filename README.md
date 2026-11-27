@@ -25,7 +25,9 @@ VoWiFiX 将 **Root 基带 EFS 层工具**（`vowifix-efs` + 切卡自动守护�
   - `CarrierProfile` 在 `com.android.phone` 进程内按 subId 命中注入：运营商名覆盖（默认 `AT&T WiFi`）、`carrier_cross_sim_ims_available_bool` 跨卡 Wi-Fi 通话（无 Wi-Fi 时借另一张卡流量注册 ePDG）、ColorOS 专有 `carrier_oplus_vodata_trigger_reason`，并自动打开用户级跨卡开关；
   - `vowifix-efs mbn selected|info|load|select|activate|ensure`：通过纯内核 QRTR 访问高通 PDC (`0x24`) 服务，配置 ID 即 MBN 文件 SHA-1；随模块分发墨西哥 AT&T `mcfg_sw.mbn`（允许漫游 VoWiFi），守护在 SIM 稳定后把基带从自动匹配的美国 AT&T 配置切回并保持（切卡时先激活 MBN，随即在新配置上合并 EFS 并用一次 QMI 刷新同时完成 SIM 重载与新 MBN 应用，整个切卡只经历一次短暂中断）；
   - IMS 看门狗：Wi-Fi 通话开关开启、蜂窝已锁/仅 IWLAN 却持续 45 秒未注册时 `cmd phone ims disable/enable` 重启 IMS（不碰 SIM，退避 30s→30min，每第 3 次改用 MCFG 刷新）；
-  - 控制台新增配置档卡片（启用 / MBN 保持 / 当前基带配置 / 立即重新应用），配置持久化于 `/data/adb/vowifix/carrier_profile.conf`。
+  - 控制台新增配置档卡片（启用 / MBN 保持 / 当前基带配置 / 立即重新应用），配置持久化于 `/data/adb/vowifix/carrier_profile.conf`；
+  - eSIM 停用/切换前（`EuiccController.switchToSubscription*`）先撤销受管卡槽的 IMS 注册，避免纯 IWLAN 注册态下 SIP 去注册超时导致系统设置提示「停用失败 / 切换失败」；
+  - 切卡守护只修补并刷新发生变化的那张卡（`patch slot0` + `refresh slot0`），卡 1 换 eSIM 不再把卡 2 一并踢下网。
 - **轻量原生控制台与快捷磁贴（`~100 KB`）**
   - 纯 Java 17 + Android 原生 View 零三方库实现，支持系统浅色/深色主题自适应与 Edge-to-Edge 安全区适配；
   - 内置框架激活自检、后台守护开关、每卡独立「禁蜂窝纯 VoWiFi」开关与一键恢复全部蜂窝、双卡与 EFS 状态诊断（支持 AOSP 跨 ROM 通用 IMS 探测，兼容魅族 Flyme、小米 HyperOS 等非 ColorOS 机型，并细分无蜂窝驻网三态漫游显示）、一键热适配（含 `6s` 落盘倒计时）、原始备份一键还原、系统 `RadioInfo` 直达、控制中心快捷磁贴与桌面图标隐藏/恢复；
