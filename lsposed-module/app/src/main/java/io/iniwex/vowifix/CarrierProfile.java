@@ -144,12 +144,50 @@ public final class CarrierProfile {
         return true;
     }
 
+    /** 本配置档会写入的全部键；换成非命中卡时必须从持久覆盖 bundle 中移除，否则名称会留给下一张卡 */
+    private static final String[] PROFILE_KEYS = {
+            "carrier_name_override_bool", "carrier_name_string", "wfc_spn_format_idx_int",
+            "wfc_data_spn_format_idx_int", "wfc_carrier_name_override_by_pnn_bool",
+            "carrier_cross_sim_ims_available_bool", "enable_cross_sim_calling_on_opportunistic_data_bool",
+            "carrier_oplus_vodata_trigger_reason",
+    };
+
+    /**
+     * 仅对「我们先前注入过」的 bundle 做清理：以 carrier_name_string 等于配置档名称为标记，
+     * 避免误删其他运营商自带的同名键。返回是否有改动。
+     */
+    public static boolean strip(Context ctx, PersistableBundle bundle) {
+        if (bundle == null) {
+            return false;
+        }
+        String name = getName(ctx);
+        String cur = bundle.getString("carrier_name_string", "");
+        if (cur == null || !cur.equals(name)) {
+            return false;
+        }
+        for (String k : PROFILE_KEYS) {
+            bundle.remove(k);
+        }
+        return true;
+    }
+
+    /** 命中则注入，否则剔除残留；返回是否注入 */
+    public static boolean injectOrStrip(Context ctx, int phoneId, PersistableBundle bundle) {
+        if (inject(ctx, phoneId, bundle)) {
+            return true;
+        }
+        if (strip(ctx, bundle)) {
+            XposedBridge.log(TAG + "phone" + phoneId + " SIM no longer matches profile, stale keys removed");
+        }
+        return false;
+    }
+
     public static boolean injectForSub(Context ctx, int subId, PersistableBundle bundle) {
         int phoneId = phoneIdForSub(subId);
         if (phoneId < 0) {
             return false;
         }
-        boolean did = inject(ctx, phoneId, bundle);
+        boolean did = injectOrStrip(ctx, phoneId, bundle);
         if (did) {
             ensureCrossSimUserSetting(ctx, phoneId);
         }

@@ -2106,6 +2106,8 @@ static int qmi_trigger_modem_efs_refresh(refresh_slot_opt_t slot_opt, uint32_t c
 #define QMI_PDC_MSG_SET_SELECTED 0x0023U
 #define QMI_PDC_MSG_LOAD 0x0026U
 #define QMI_PDC_MSG_ACTIVATE 0x0027U
+#define QMI_PDC_MSG_GET_FEATURE 0x0029U
+#define QMI_PDC_MSG_SET_FEATURE 0x002AU
 #define QMI_PDC_MSG_GET_INFO 0x0028U
 #define QMI_HDR_FLAG_IND 0x04U
 #define PDC_ID_LEN 20
@@ -2416,6 +2418,73 @@ static int pdc_load(pdc_client_t *c, const uint8_t id[PDC_ID_LEN], const uint8_t
     return present == 1 ? 0 : -1;
 }
 
+/* 打印一条 PDC 报文的全部 TLV（调试/探测字段布局用） */
+static void pdc_dump_tlvs(const char *tag, const uint8_t *buf, size_t len) {
+    const struct qmi_msg_hdr *h = (const struct qmi_msg_hdr *)buf;
+    size_t off = sizeof(*h), end = off + h->msg_len;
+    if (end > len) end = len;
+    while (off + 3 <= end) {
+        uint8_t t = buf[off];
+        uint16_t l = (uint16_t)(buf[off + 1] | ((uint16_t)buf[off + 2] << 8));
+        off += 3;
+        if (off + l > end) break;
+        printf("%s tlv=0x%02x len=%u val=", tag, t, l);
+        for (uint16_t i = 0; i < l && i < 24; i++) printf("%02x", buf[off + i]);
+        if (l == 4) printf(" (u32=%u)", (unsigned)(buf[off] | (buf[off + 1] << 8) | (buf[off + 2] << 16) | ((uint32_t)buf[off + 3] << 24)));
+        else if (l == 1) printf(" (u8=%u)", buf[off]);
+        printf("\n");
+        off += l;
+    }
+}
+
+/*
+ * QMI_PDC_GET_FEATURE (0x29)：请求 0x01 slot_id(u32)，0x10 indication_token；
+ * 指示：0x01 error，0x10 token，0x11 selection_mode(0 关闭/1 IIN/2 IMSI)，0x12 carrier，
+ *       0x13 flexmap_enabled(u8)，0x14 refresh_mode(0 激活需重启基带/1 激活走刷新)。
+ * 返回 0 并把指示报文留在 rsp（长度 *out_len），失败 -1。
+ */
+static int pdc_get_feature(pdc_client_t *c, uint32_t slot, uint8_t *rsp, size_t cap, int *out_len) {
+    uint8_t body[32];
+    size_t n = 0;
+    n += pdc_put_u32(body + n, 0x01, slot);
+    n += pdc_put_u32(body + n, 0x10, 0x0b);
+    int e = pdc_req(c, QMI_PDC_MSG_GET_FEATURE, body, n, rsp, cap, NULL);
+    if (e != 0) { fprintf(stderr, "PDC get_feature rejected err=%d\n", e); return -1; }
+    int in = pdc_wait(c, QMI_HDR_FLAG_IND, QMI_PDC_MSG_GET_FEATURE, 0, rsp, cap, 3000);
+    if (in < 0) { fprintf(stderr, "PDC get_feature: no indication\n"); return -1; }
+    *out_len = in;
+    return 0;
+}
+
+static int pdc_tlv_u32(const uint8_t *buf, size_t len, uint8_t type, uint32_t *out) {
+    const uint8_t *v; uint16_t vl;
+    if (pdc_find_tlv(buf, len, type, &v, &vl) != 0) return -1;
+    if (vl == 4) *out = (uint32_t)(v[0] | (v[1] << 8) | (v[2] << 16) | ((uint32_t)v[3] << 24));
+    else if (vl == 1) *out = v[0];
+    else return -1;
+    return 0;
+}
+
+/*
+ * QMI_PDC_SET_FEATURE (0x2A)：0x01 slot_id，0x10 token，0x11 selection_mode，0x14 refresh_mode。
+ * sel/refresh 传 -1 表示不修改。基带把该设置持久化在 EFS 中，重启后仍有效。
+ */
+static int pdc_set_feature(pdc_client_t *c, uint32_t slot, int sel, int refresh) {
+    uint8_t body[48], rsp[512];
+    size_t n = 0;
+    n += pdc_put_u32(body + n, 0x01, slot);
+    n += pdc_put_u32(body + n, 0x10, 0x0c);
+    if (sel >= 0) n += pdc_put_u32(body + n, 0x11, (uint32_t)sel);
+    if (refresh >= 0) n += pdc_put_u32(body + n, 0x14, (uint32_t)refresh);
+    int e = pdc_req(c, QMI_PDC_MSG_SET_FEATURE, body, n, rsp, sizeof(rsp), NULL);
+    if (e != 0) { fprintf(stderr, "PDC set_feature rejected err=%d\n", e); return -1; }
+    int in = pdc_wait(c, QMI_HDR_FLAG_IND, QMI_PDC_MSG_SET_FEATURE, 0, rsp, sizeof(rsp), 3000);
+    if (in < 0) { fprintf(stderr, "PDC set_feature: no indication\n"); return -1; }
+    int ie = pdc_ind_error(rsp, (size_t)in);
+    if (ie != 0) { fprintf(stderr, "PDC set_feature indication error=%d\n", ie); return -1; }
+    return 0;
+}
+
 static int pdc_parse_sub(const char *arg, uint32_t *sub) {
     if (!arg || strcmp(arg, "slot0") == 0) { *sub = QMI_SUBS_PRIMARY; return 0; }
     if (strcmp(arg, "slot1") == 0) { *sub = QMI_SUBS_SECONDARY; return 0; }
@@ -2433,7 +2502,7 @@ static int pdc_parse_sub(const char *arg, uint32_t *sub) {
  */
 static int pdc_cli(int argc, const char **argv) {
     if (argc < 1) {
-        fprintf(stderr, "Usage: mbn selected [slot]|info <id>|load <file>|select <id> [slot]|activate [slot]|ensure <file> [slot]\n");
+        fprintf(stderr, "Usage: mbn selected [slot]|info <id>|load <file>|select <id> [slot]|activate [slot]|ensure <file> [slot]|feature [slot]|setfeature <sel|-> <refresh|-> [slot]\n");
         return 2;
     }
     const char *sub_cmd = argv[0];
@@ -2474,6 +2543,27 @@ static int pdc_cli(int argc, const char **argv) {
         if (pdc_activate(&c, sub) != 0) goto out;
         printf("MBN_ACTIVATE_OK sub=%u\n", sub);
         rc = 0;
+    } else if (strcmp(sub_cmd, "feature") == 0) {
+        /* mbn feature [slot] -> MBN_FEATURE slot=N selection_mode=.. refresh_mode=.. 及全部 TLV */
+        if (pdc_parse_sub(argc >= 2 ? argv[1] : NULL, &sub) != 0) goto usage;
+        uint8_t rsp[512]; int rl = 0;
+        if (pdc_get_feature(&c, sub, rsp, sizeof(rsp), &rl) != 0) goto out;
+        pdc_dump_tlvs("MBN_FEATURE_TLV", rsp, (size_t)rl);
+        uint32_t sm = 0xffffffffU, rm = 0xffffffffU, fm = 0xffffffffU, cr = 0xffffffffU;
+        pdc_tlv_u32(rsp, (size_t)rl, 0x11, &sm); pdc_tlv_u32(rsp, (size_t)rl, 0x12, &cr);
+        pdc_tlv_u32(rsp, (size_t)rl, 0x13, &fm); pdc_tlv_u32(rsp, (size_t)rl, 0x14, &rm);
+        printf("MBN_FEATURE slot=%u error=%d selection_mode=%d carrier=%d flexmap=%d refresh_mode=%d\n", sub,
+               pdc_ind_error(rsp, (size_t)rl), (int)sm, (int)cr, (int)fm, (int)rm);
+        rc = 0;
+    } else if (strcmp(sub_cmd, "setfeature") == 0 && argc >= 3) {
+        /* mbn setfeature <sel|-> <refresh|-> [slot]  （- 表示不改） */
+        if (pdc_parse_sub(argc >= 4 ? argv[3] : NULL, &sub) != 0) goto usage;
+        int sel = strcmp(argv[1], "-") == 0 ? -1 : atoi(argv[1]);
+        int rf = strcmp(argv[2], "-") == 0 ? -1 : atoi(argv[2]);
+        if (sel < -1 || sel > 2 || rf < -1 || rf > 1) goto usage;
+        if (pdc_set_feature(&c, sub, sel, rf) != 0) goto out;
+        printf("MBN_SETFEATURE_OK slot=%u selection_mode=%d refresh_mode=%d\n", sub, sel, rf);
+        rc = 0;
     } else if (strcmp(sub_cmd, "ensure") == 0 && argc >= 2) {
         if (pdc_parse_sub(argc >= 3 ? argv[2] : NULL, &sub) != 0) goto usage;
         uint8_t *data = NULL; size_t dlen = 0;
@@ -2497,7 +2587,7 @@ static int pdc_cli(int argc, const char **argv) {
     }
     goto out;
 usage:
-    fprintf(stderr, "Usage: mbn selected [slot]|info <id>|load <file>|select <id> [slot]|activate [slot]|ensure <file> [slot]\n");
+    fprintf(stderr, "Usage: mbn selected [slot]|info <id>|load <file>|select <id> [slot]|activate [slot]|ensure <file> [slot]|feature [slot]|setfeature <sel|-> <refresh|-> [slot]\n");
     rc = 2;
 out:
     pdc_close(&c);

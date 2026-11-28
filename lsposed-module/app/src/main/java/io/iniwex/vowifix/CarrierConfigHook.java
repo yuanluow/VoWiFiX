@@ -149,7 +149,8 @@ public final class CarrierConfigHook {
                 // 使用占位确保 isEmpty() 为 false 后注入全部键
                 target.putBoolean("carrier_wfc_ims_available_bool", true);
                 injectWfcKeys(target);
-                CarrierProfile.inject(loaderContext(loader), phoneId, target);
+                // 命中注入；换成其他运营商的卡时把先前注入的名称/跨卡键从持久覆盖中剔除
+                CarrierProfile.injectOrStrip(loaderContext(loader), phoneId, target);
                 if (isOplusLoader) {
                     XposedHelpers.setBooleanField(loader, "mShouldOverrideConfig", true);
                 }
@@ -195,7 +196,7 @@ public final class CarrierConfigHook {
                         Context c = loaderContext(param.thisObject);
                         int phoneId = CarrierProfile.phoneIdForSub((Integer) param.args[0]);
                         if (c != null && phoneId >= 0) {
-                            CarrierProfile.inject(c, phoneId, (PersistableBundle) res);
+                            CarrierProfile.injectOrStrip(c, phoneId, (PersistableBundle) res);
                         }
                     }
                 }
