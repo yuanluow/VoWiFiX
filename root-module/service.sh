@@ -354,7 +354,7 @@ profile_pre_swap() {
     for s in 0 1; do
         profile_slot_match "$s" || continue
         eval "act=\$PT_MBN_ACT_$s"
-        [ "${act:-0}" -ge 3 ] && continue
+        [ "${act:-0}" -ge 3 ] && { log_msg "WARN: [sim_hot_swap] slot$s MBN activation cap reached ($act), skipping"; continue; }
         is_call_active && continue
         profile_mbn_active "$s" && continue
         profile_mbn_ensure "$s" "sim_hot_swap"; prc=$?
@@ -398,6 +398,7 @@ profile_tick() {
             if is_call_active; then
                 eval "PT_MBN_NEXT_$s=$((now + 15))"
             elif [ "$mbn_act" -ge 3 ]; then
+                log_msg "WARN: [profile] slot$s MBN activated $mbn_act times this SIM session without sticking, pausing keeper 30 min"
                 eval "PT_MBN_NEXT_$s=$((now + 1800))"
             else
                 profile_mbn_ensure "$s" "profile"; prc=$?
@@ -736,6 +737,10 @@ while true; do
         fi
 
         if is_sim_settled; then
+            # 记录本次处理所依据的卡槽签名；换了卡的槽位重置配置档计数（MBN 激活次数/IMS 退避）
+            HANDLED_S0="$(get_slot_sig 0)"; HANDLED_S1="$(get_slot_sig 1)"
+            [ "$HANDLED_S0" != "$DONE_S0" ] && profile_reset_slot_state 0
+            [ "$HANDLED_S1" != "$DONE_S1" ] && profile_reset_slot_state 1
             if [ ! -f "$DISABLED_FLAG" ] && profile_pre_swap; then
                 # PDC 激活会立刻把新 MBN 的 EFS 项写入，但基带真正重启往往滞后 30-50 秒。
                 # 不等它：马上在新 EFS 上做合并，并用 QMI 刷新把「重载 SIM + 应用新 MBN」合成同一次中断，
@@ -745,9 +750,14 @@ while true; do
             fi
             SCOPE="$(swap_scope)"
             apply_patch_and_refresh "sim_hot_swap" "$SCOPE"
-            PREV_SIG="$(get_sim_sig)"
-            DONE_S0="$(get_slot_sig 0)"; DONE_S1="$(get_slot_sig 1)"
+            # 以「本次处理时」的签名作为基线，而不是处理结束后的当前值：
+            # 若处理期间（刷新/等待的几十秒内）用户又换了一张卡，下一轮能立刻发现并再处理一次
+            PREV_SIG="$SETTLED_SIG"
+            DONE_S0="$HANDLED_S0"; DONE_S1="$HANDLED_S1"
             SAW_CHANGE=0
+            if [ "$(get_sim_sig)" != "$SETTLED_SIG" ]; then
+                log_msg "INFO: [sim_hot_swap] SIM changed again during processing, re-evaluating"
+            fi
         fi
     fi
 done

@@ -1,6 +1,6 @@
 id=vowifix
 name=VoWiFiX
-version=v1.1.0
-versionCode=110
+version=v1.1.1
+versionCode=111
 author=iniwex, yuanluow
 description=VoWiFiX 原生 VoWiFi 全栈增强模块（KSU/APatch/Magisk）：IMS 能力解锁、双后端 Diag 跨运营商双卡 EFS 合并与切卡免重启 QMI MCFG 热刷新；禁蜂窝可按卡 PLMN 绑定；内置 AT&T MVNO（RedPocket）配置档：墨西哥 AT&T MBN 保持、跨卡 Wi-Fi 通话、IMS 看门狗。

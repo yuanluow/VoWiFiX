@@ -31,10 +31,11 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 public final class CellBlockHook {
 
     private static final String TAG = "[VoWiFiX-CellBlock] ";
-    private static final long LOCK_DEBOUNCE_MS = 65_000L;
+    /* 两次手动锁网请求之间的最小间隔：只用来避免对同一状态反复下发，SIM 重载后会被清零立即重锁 */
+    private static final long LOCK_DEBOUNCE_MS = 12_000L;
     private static final long SELF_AUTO_RESTORE_WINDOW_MS = 5_000L;
     private static final long CALL_IDLE_RESYNC_POLL_MS = 5_000L;
-    private static final long GUARD_PERIOD_MS = 10_000L;
+    private static final long GUARD_PERIOD_MS = 4_000L;
 
     private static final Object STATE_LOCK = new Object();
     private static final AtomicBoolean OBSERVER_REGISTERED = new AtomicBoolean(false);
@@ -44,6 +45,9 @@ public final class CellBlockHook {
     private static final long[] LAST_LOCK_TRIGGER_MS = new long[]{0L, 0L};
     private static final long[] SELF_AUTO_RESTORE_UNTIL_MS = new long[]{0L, 0L};
     private static final boolean[] PENDING_RESYNC_AFTER_CALL = new boolean[]{false, false};
+    /* SIM 刚经历重载（切 eSIM / MCFG 刷新 / 基带重启）：基带侧手动选网已丢失，下一次有机会就必须重新下发，不信任旧 ServiceState */
+    private static final boolean[] RELOCK_AFTER_RELOAD = new boolean[]{false, false};
+    private static final AtomicBoolean SIM_RECEIVER_REGISTERED = new AtomicBoolean(false);
     private static final long[] LAST_SANITIZE_SYNC_MS = new long[]{0L, 0L};
     private static final Handler MAIN_HANDLER = new Handler(Looper.getMainLooper());
     private static volatile Runnable pendingSyncRunnable;
@@ -215,7 +219,11 @@ public final class CellBlockHook {
             return;
         }
         if (shouldBlock) {
-            if (isAlreadyLockedOnBlockPlmn(phone, ss)) {
+            boolean relock;
+            synchronized (STATE_LOCK) {
+                relock = RELOCK_AFTER_RELOAD[slotId];
+            }
+            if (!relock && isAlreadyLockedOnBlockPlmn(phone, ss)) {
                 synchronized (STATE_LOCK) {
                     MANAGED_BLOCKED[slotId] = true;
                 }
@@ -224,7 +232,7 @@ public final class CellBlockHook {
             long now = System.currentTimeMillis();
             boolean shouldTrigger;
             synchronized (STATE_LOCK) {
-                shouldTrigger = (now - LAST_LOCK_TRIGGER_MS[slotId]) >= LOCK_DEBOUNCE_MS;
+                shouldTrigger = relock || (now - LAST_LOCK_TRIGGER_MS[slotId]) >= LOCK_DEBOUNCE_MS;
                 if (shouldTrigger) {
                     LAST_LOCK_TRIGGER_MS[slotId] = now;
                 }
@@ -243,7 +251,11 @@ public final class CellBlockHook {
                         markPendingResyncAfterCall(cl, slotId);
                         return;
                     }
-                    if (shouldInterceptSlot(c, slotId) && !isAlreadyLockedOnBlockPlmn(p, null)) {
+                    boolean force;
+                    synchronized (STATE_LOCK) {
+                        force = RELOCK_AFTER_RELOAD[slotId];
+                    }
+                    if (shouldInterceptSlot(c, slotId) && (force || !isAlreadyLockedOnBlockPlmn(p, null))) {
                         applyManualBlockPlmn(p, slotId);
                     }
                 });
@@ -281,6 +293,7 @@ public final class CellBlockHook {
             PENDING_RESYNC_AFTER_CALL[slotId] = false;
             LAST_LOCK_TRIGGER_MS[slotId] = System.currentTimeMillis();
             MANAGED_BLOCKED[slotId] = true;
+            RELOCK_AFTER_RELOAD[slotId] = false;
         }
 
         ClassLoader cl = phone.getClass().getClassLoader();
@@ -596,6 +609,7 @@ public final class CellBlockHook {
             cr.registerContentObserver(Settings.Global.getUriFor(CellBlockConfig.slotPlmnKey(0)), false, obs);
             cr.registerContentObserver(Settings.Global.getUriFor(CellBlockConfig.slotPlmnKey(1)), false, obs);
             XposedBridge.log(TAG + "Registered Settings.Global cell-block observer");
+            registerSimStateReceiver(ctx, phoneCl);
             scheduleSyncAllPhones(phoneCl);
             startPeriodicGuard(phoneCl);
         } catch (Throwable t) {
@@ -751,7 +765,11 @@ public final class CellBlockHook {
                         continue;
                     }
                     if (shouldBlock) {
-                        if (isAlreadyLockedOnBlockPlmn(phone, null)) {
+                        boolean relock;
+                        synchronized (STATE_LOCK) {
+                            relock = RELOCK_AFTER_RELOAD[i];
+                        }
+                        if (!relock && isAlreadyLockedOnBlockPlmn(phone, null)) {
                             synchronized (STATE_LOCK) {
                                 MANAGED_BLOCKED[i] = true;
                             }
@@ -759,7 +777,7 @@ public final class CellBlockHook {
                         }
                         boolean inFlight;
                         synchronized (STATE_LOCK) {
-                            inFlight = MANAGED_BLOCKED[i] && (now - LAST_LOCK_TRIGGER_MS[i]) < LOCK_DEBOUNCE_MS;
+                            inFlight = !relock && MANAGED_BLOCKED[i] && (now - LAST_LOCK_TRIGGER_MS[i]) < LOCK_DEBOUNCE_MS;
                         }
                         if (!inFlight) {
                             applyManualBlockPlmn(phone, i);
@@ -994,8 +1012,9 @@ public final class CellBlockHook {
             return false;
         }
 
+        // READY 阶段 IMSI 已可读、基带已开始选网，此时就下发锁网能比等 LOADED 再快几秒
         String simState = getSlotProp("gsm.sim.state", slotId);
-        if (!"LOADED".equalsIgnoreCase(simState)) {
+        if (!"LOADED".equalsIgnoreCase(simState) && !"READY".equalsIgnoreCase(simState)) {
             return false;
         }
 
@@ -1048,7 +1067,51 @@ public final class CellBlockHook {
         if (simState.isEmpty() || "LOADED".equalsIgnoreCase(simState) || "ABSENT".equalsIgnoreCase(simState)) {
             return false;
         }
+        if ("READY".equalsIgnoreCase(simState) && !getSlotProp("gsm.sim.operator.numeric", slotId).isEmpty()) {
+            // IMSI 已读出：不再算重载中，允许立刻裁决并锁网
+            return false;
+        }
+        // 真正的重载中间态：基带侧手动选网必然丢失，标记重载完成后强制重锁并清掉节流
+        synchronized (STATE_LOCK) {
+            if (MANAGED_BLOCKED[slotId] && !RELOCK_AFTER_RELOAD[slotId]) {
+                RELOCK_AFTER_RELOAD[slotId] = true;
+                LAST_LOCK_TRIGGER_MS[slotId] = 0L;
+                XposedBridge.log(TAG + "slot" + slotId + " SIM reloading (" + simState + "), will relock as soon as it is back");
+            }
+        }
         return true;
+    }
+
+    /**
+     * 监听 SIM 状态广播：READY/LOADED 一到立刻同步，不等 ServiceState 回调或周期守护。
+     */
+    private static void registerSimStateReceiver(final Context ctx, final ClassLoader cl) {
+        if (ctx == null || !SIM_RECEIVER_REGISTERED.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            Context app = ctx.getApplicationContext() != null ? ctx.getApplicationContext() : ctx;
+            android.content.IntentFilter f = new android.content.IntentFilter();
+            f.addAction("android.intent.action.SIM_STATE_CHANGED");
+            f.addAction("android.telephony.action.SIM_CARD_STATE_CHANGED");
+            f.addAction("android.telephony.action.SIM_APPLICATION_STATE_CHANGED");
+            android.content.BroadcastReceiver r = new android.content.BroadcastReceiver() {
+                @Override
+                public void onReceive(Context c, android.content.Intent intent) {
+                    // 重载中间态也要走一遍，以便 isSlotReloading 及时打上 RELOCK 标记
+                    scheduleSyncAllPhones(cl);
+                }
+            };
+            if (android.os.Build.VERSION.SDK_INT >= 33) {
+                app.registerReceiver(r, f, Context.RECEIVER_EXPORTED);
+            } else {
+                app.registerReceiver(r, f);
+            }
+            XposedBridge.log(TAG + "Registered SIM state receiver");
+        } catch (Throwable t) {
+            SIM_RECEIVER_REGISTERED.set(false);
+            XposedBridge.log(TAG + "Failed to register SIM state receiver: " + t);
+        }
     }
 
     /**

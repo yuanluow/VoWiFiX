@@ -2106,8 +2106,9 @@ static int qmi_trigger_modem_efs_refresh(refresh_slot_opt_t slot_opt, uint32_t c
 #define QMI_PDC_MSG_SET_SELECTED 0x0023U
 #define QMI_PDC_MSG_LOAD 0x0026U
 #define QMI_PDC_MSG_ACTIVATE 0x0027U
-#define QMI_PDC_MSG_GET_FEATURE 0x0029U
-#define QMI_PDC_MSG_SET_FEATURE 0x002AU
+/* 0x29 = GET_CONFIG_LIMITS，0x2A = GET_DEFAULT_CONFIG_INFO（实机探测确认），特性读写在 0x2D/0x2E */
+#define QMI_PDC_MSG_GET_FEATURE 0x002DU
+#define QMI_PDC_MSG_SET_FEATURE 0x002EU
 #define QMI_PDC_MSG_GET_INFO 0x0028U
 #define QMI_HDR_FLAG_IND 0x04U
 #define PDC_ID_LEN 20
@@ -2331,6 +2332,8 @@ static int pdc_req(pdc_client_t *c, uint16_t msg, const uint8_t *body, size_t bl
     return pdc_resp_error(rsp, (size_t)n);
 }
 
+static void pdc_dump_tlvs(const char *tag, const uint8_t *buf, size_t len);
+
 /* 查询当前为指定订阅选中的 SW 配置；返回 0 并填 id，1=未选择任何配置，-1=失败 */
 static int pdc_get_selected(pdc_client_t *c, uint32_t sub, uint8_t id[PDC_ID_LEN]) {
     uint8_t body[32], rsp[512];
@@ -2344,6 +2347,11 @@ static int pdc_get_selected(pdc_client_t *c, uint32_t sub, uint8_t id[PDC_ID_LEN
     if (in < 0) { fprintf(stderr, "PDC get_selected: no indication\n"); return -1; }
     int ie = pdc_ind_error(rsp, (size_t)in);
     const uint8_t *v; uint16_t vl;
+    if (getenv("VX_PDC_DUMP")) pdc_dump_tlvs("MBN_SELECTED_TLV", rsp, (size_t)in);
+    /* 指示：0x10 = 当前生效(active)配置，0x11 = 待生效(pending/selected)配置 */
+    if (pdc_find_tlv(rsp, (size_t)in, 0x10, &v, &vl) == 0 && vl >= 1 + PDC_ID_LEN && v[0] == PDC_ID_LEN) {
+        char ah[PDC_ID_LEN * 2 + 1]; pdc_id_to_hex(v + 1, ah); printf("MBN_ACTIVE sub=%u id=%s\n", sub, ah);
+    }
     if (pdc_find_tlv(rsp, (size_t)in, 0x11, &v, &vl) == 0 && vl >= 1 + PDC_ID_LEN && v[0] == PDC_ID_LEN) {
         memcpy(id, v + 1, PDC_ID_LEN);
         return 0;
@@ -2438,7 +2446,7 @@ static void pdc_dump_tlvs(const char *tag, const uint8_t *buf, size_t len) {
 }
 
 /*
- * QMI_PDC_GET_FEATURE (0x29)：请求 0x01 slot_id(u32)，0x10 indication_token；
+ * QMI_PDC_GET_FEATURE (0x2D)：请求 0x01 slot_id(u32)，0x10 indication_token；
  * 指示：0x01 error，0x10 token，0x11 selection_mode(0 关闭/1 IIN/2 IMSI)，0x12 carrier，
  *       0x13 flexmap_enabled(u8)，0x14 refresh_mode(0 激活需重启基带/1 激活走刷新)。
  * 返回 0 并把指示报文留在 rsp（长度 *out_len），失败 -1。
@@ -2466,15 +2474,17 @@ static int pdc_tlv_u32(const uint8_t *buf, size_t len, uint8_t type, uint32_t *o
 }
 
 /*
- * QMI_PDC_SET_FEATURE (0x2A)：0x01 slot_id，0x10 token，0x11 selection_mode，0x14 refresh_mode。
+ * QMI_PDC_SET_FEATURE (0x2E)：0x01 slot_id，0x10 token，0x11 selection_mode，0x14 refresh_mode。
  * sel/refresh 传 -1 表示不修改。基带把该设置持久化在 EFS 中，重启后仍有效。
  */
-static int pdc_set_feature(pdc_client_t *c, uint32_t slot, int sel, int refresh) {
-    uint8_t body[48], rsp[512];
+static int pdc_set_feature(pdc_client_t *c, uint32_t slot, int sel, int refresh, int carrier, int flexmap) {
+    uint8_t body[64], rsp[512];
     size_t n = 0;
     n += pdc_put_u32(body + n, 0x01, slot);
     n += pdc_put_u32(body + n, 0x10, 0x0c);
     if (sel >= 0) n += pdc_put_u32(body + n, 0x11, (uint32_t)sel);
+    if (carrier >= 0) n += pdc_put_u32(body + n, 0x12, (uint32_t)carrier);
+    if (flexmap >= 0) { body[n] = 0x13; body[n + 1] = 1; body[n + 2] = 0; body[n + 3] = (uint8_t)flexmap; n += 4; }
     if (refresh >= 0) n += pdc_put_u32(body + n, 0x14, (uint32_t)refresh);
     int e = pdc_req(c, QMI_PDC_MSG_SET_FEATURE, body, n, rsp, sizeof(rsp), NULL);
     if (e != 0) { fprintf(stderr, "PDC set_feature rejected err=%d\n", e); return -1; }
@@ -2556,13 +2566,15 @@ static int pdc_cli(int argc, const char **argv) {
                pdc_ind_error(rsp, (size_t)rl), (int)sm, (int)cr, (int)fm, (int)rm);
         rc = 0;
     } else if (strcmp(sub_cmd, "setfeature") == 0 && argc >= 3) {
-        /* mbn setfeature <sel|-> <refresh|-> [slot]  （- 表示不改） */
+        /* mbn setfeature <sel|-> <refresh|-> [slot] [carrier|-] [flexmap|-]  （- 表示不改） */
         if (pdc_parse_sub(argc >= 4 ? argv[3] : NULL, &sub) != 0) goto usage;
         int sel = strcmp(argv[1], "-") == 0 ? -1 : atoi(argv[1]);
         int rf = strcmp(argv[2], "-") == 0 ? -1 : atoi(argv[2]);
-        if (sel < -1 || sel > 2 || rf < -1 || rf > 1) goto usage;
-        if (pdc_set_feature(&c, sub, sel, rf) != 0) goto out;
-        printf("MBN_SETFEATURE_OK slot=%u selection_mode=%d refresh_mode=%d\n", sub, sel, rf);
+        int cr = (argc >= 5 && strcmp(argv[4], "-") != 0) ? atoi(argv[4]) : -1;
+        int fm = (argc >= 6 && strcmp(argv[5], "-") != 0) ? atoi(argv[5]) : -1;
+        if (sel < -1 || sel > 3 || rf < -1 || rf > 1 || fm > 1) goto usage;
+        if (pdc_set_feature(&c, sub, sel, rf, cr, fm) != 0) goto out;
+        printf("MBN_SETFEATURE_OK slot=%u selection_mode=%d refresh_mode=%d carrier=%d flexmap=%d\n", sub, sel, rf, cr, fm);
         rc = 0;
     } else if (strcmp(sub_cmd, "ensure") == 0 && argc >= 2) {
         if (pdc_parse_sub(argc >= 3 ? argv[2] : NULL, &sub) != 0) goto usage;
