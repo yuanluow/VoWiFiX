@@ -33,6 +33,23 @@ public final class CellBlockHook {
     private static final String TAG = "[VoWiFiX-CellBlock] ";
     /* 两次手动锁网请求之间的最小间隔：只用来避免对同一状态反复下发，SIM 重载后会被清零立即重锁 */
     private static final long LOCK_DEBOUNCE_MS = 12_000L;
+    /* SIM 重载后的重锁：直到 ServiceState 确认已是手动选网之前，每 3 秒重发一次（READY 阶段的请求可能被基带丢弃） */
+    private static final long RELOCK_RETRY_MS = 3_000L;
+    private static final long[] LAST_LOCK_SEND_MS = new long[]{0L, 0L};
+    /* 重锁模式最多持续 90 秒，超时回到普通 12 秒节流，避免 ServiceState 一直不确认时每 3 秒无限重发 */
+    private static final long RELOCK_MAX_MS = 90_000L;
+    private static final long[] RELOCK_SINCE_MS = new long[]{0L, 0L};
+
+    /** 读取并在超时后自动退出重锁模式；须在持有 STATE_LOCK 时调用 */
+    private static boolean relockActiveLocked(int slotId) {
+        if (!RELOCK_AFTER_RELOAD[slotId]) return false;
+        if (System.currentTimeMillis() - RELOCK_SINCE_MS[slotId] > RELOCK_MAX_MS) {
+            RELOCK_AFTER_RELOAD[slotId] = false;
+            XposedBridge.log(TAG + "slot" + slotId + " relock window expired without ServiceState confirmation");
+            return false;
+        }
+        return true;
+    }
     private static final long SELF_AUTO_RESTORE_WINDOW_MS = 5_000L;
     private static final long CALL_IDLE_RESYNC_POLL_MS = 5_000L;
     private static final long GUARD_PERIOD_MS = 4_000L;
@@ -75,11 +92,21 @@ public final class CellBlockHook {
                 }
                 Object phone = getPhoneBySlot(cl, 0);
                 Context ctx = safeGetContext(phone);
+                if (ctx == null) {
+                    // Phone 还拿不到 context 时退回 ActivityThread 的应用 Context（进程被 kill 后重启时常见）
+                    ctx = safeGetAppContext();
+                }
                 if (ctx != null) {
                     ensureObserverAndReportRaf(ctx, 0, safeGetModemRaf(phone));
                 }
-                if (!OBSERVER_REGISTERED.get() && ++tries < 60) {
-                    MAIN_HANDLER.postDelayed(this, 5_000L);
+                if (!OBSERVER_REGISTERED.get()) {
+                    if (tries % 6 == 0) {
+                        XposedBridge.log(TAG + "observer not yet registered (try " + tries + "): phone="
+                                + (phone != null) + " ctx=" + (ctx != null));
+                    }
+                    if (++tries < 60) {
+                        MAIN_HANDLER.postDelayed(this, 5_000L);
+                    }
                 }
             }
         }, 5_000L);
@@ -221,18 +248,23 @@ public final class CellBlockHook {
         if (shouldBlock) {
             boolean relock;
             synchronized (STATE_LOCK) {
-                relock = RELOCK_AFTER_RELOAD[slotId];
+                relock = relockActiveLocked(slotId);
             }
-            if (!relock && isAlreadyLockedOnBlockPlmn(phone, ss)) {
+            if (isAlreadyLockedOnBlockPlmn(phone, ss)) {
                 synchronized (STATE_LOCK) {
                     MANAGED_BLOCKED[slotId] = true;
+                    if (RELOCK_AFTER_RELOAD[slotId]) {
+                        RELOCK_AFTER_RELOAD[slotId] = false;
+                        XposedBridge.log(TAG + "slot" + slotId + " relock confirmed by ServiceState");
+                    }
                 }
                 return;
             }
             long now = System.currentTimeMillis();
             boolean shouldTrigger;
             synchronized (STATE_LOCK) {
-                shouldTrigger = relock || (now - LAST_LOCK_TRIGGER_MS[slotId]) >= LOCK_DEBOUNCE_MS;
+                long gap = relock ? RELOCK_RETRY_MS : LOCK_DEBOUNCE_MS;
+                shouldTrigger = (now - LAST_LOCK_TRIGGER_MS[slotId]) >= gap;
                 if (shouldTrigger) {
                     LAST_LOCK_TRIGGER_MS[slotId] = now;
                 }
@@ -251,11 +283,7 @@ public final class CellBlockHook {
                         markPendingResyncAfterCall(cl, slotId);
                         return;
                     }
-                    boolean force;
-                    synchronized (STATE_LOCK) {
-                        force = RELOCK_AFTER_RELOAD[slotId];
-                    }
-                    if (shouldInterceptSlot(c, slotId) && (force || !isAlreadyLockedOnBlockPlmn(p, null))) {
+                    if (shouldInterceptSlot(c, slotId) && !isAlreadyLockedOnBlockPlmn(p, null)) {
                         applyManualBlockPlmn(p, slotId);
                     }
                 });
@@ -289,11 +317,16 @@ public final class CellBlockHook {
             return;
         }
         synchronized (STATE_LOCK) {
+            long now = System.currentTimeMillis();
+            if (now - LAST_LOCK_SEND_MS[slotId] < 1_000L) {
+                return; // 同一时刻的多路触发（ServiceState 回调 + 广播 + 守护）只发一次
+            }
+            LAST_LOCK_SEND_MS[slotId] = now;
             SELF_AUTO_RESTORE_UNTIL_MS[slotId] = 0L;
             PENDING_RESYNC_AFTER_CALL[slotId] = false;
-            LAST_LOCK_TRIGGER_MS[slotId] = System.currentTimeMillis();
+            LAST_LOCK_TRIGGER_MS[slotId] = now;
             MANAGED_BLOCKED[slotId] = true;
-            RELOCK_AFTER_RELOAD[slotId] = false;
+            // RELOCK_AFTER_RELOAD 不在这里清除：等 ServiceState 确认进入手动选网后才算重锁完成
         }
 
         ClassLoader cl = phone.getClass().getClassLoader();
@@ -767,17 +800,22 @@ public final class CellBlockHook {
                     if (shouldBlock) {
                         boolean relock;
                         synchronized (STATE_LOCK) {
-                            relock = RELOCK_AFTER_RELOAD[i];
+                            relock = relockActiveLocked(i);
                         }
-                        if (!relock && isAlreadyLockedOnBlockPlmn(phone, null)) {
+                        if (isAlreadyLockedOnBlockPlmn(phone, null)) {
                             synchronized (STATE_LOCK) {
                                 MANAGED_BLOCKED[i] = true;
+                                if (RELOCK_AFTER_RELOAD[i]) {
+                                    RELOCK_AFTER_RELOAD[i] = false;
+                                    XposedBridge.log(TAG + "slot" + i + " relock confirmed by ServiceState");
+                                }
                             }
                             continue;
                         }
                         boolean inFlight;
                         synchronized (STATE_LOCK) {
-                            inFlight = !relock && MANAGED_BLOCKED[i] && (now - LAST_LOCK_TRIGGER_MS[i]) < LOCK_DEBOUNCE_MS;
+                            long gap = relock ? RELOCK_RETRY_MS : LOCK_DEBOUNCE_MS;
+                            inFlight = MANAGED_BLOCKED[i] && (now - LAST_LOCK_TRIGGER_MS[i]) < gap;
                         }
                         if (!inFlight) {
                             applyManualBlockPlmn(phone, i);
@@ -1075,6 +1113,7 @@ public final class CellBlockHook {
         synchronized (STATE_LOCK) {
             if (MANAGED_BLOCKED[slotId] && !RELOCK_AFTER_RELOAD[slotId]) {
                 RELOCK_AFTER_RELOAD[slotId] = true;
+                RELOCK_SINCE_MS[slotId] = System.currentTimeMillis();
                 LAST_LOCK_TRIGGER_MS[slotId] = 0L;
                 XposedBridge.log(TAG + "slot" + slotId + " SIM reloading (" + simState + "), will relock as soon as it is back");
             }
@@ -1183,6 +1222,16 @@ public final class CellBlockHook {
         } catch (Throwable ignored) {
         }
         return null;
+    }
+
+    private static Context safeGetAppContext() {
+        try {
+            Class<?> at = Class.forName("android.app.ActivityThread");
+            Object app = XposedHelpers.callStaticMethod(at, "currentApplication");
+            return app instanceof Context ? (Context) app : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
     }
 
     private static Context safeGetContext(Object phone) {
