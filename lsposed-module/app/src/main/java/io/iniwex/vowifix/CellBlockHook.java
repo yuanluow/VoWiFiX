@@ -40,6 +40,44 @@ public final class CellBlockHook {
     private static final long RELOCK_MAX_MS = 90_000L;
     private static final long[] RELOCK_SINCE_MS = new long[]{0L, 0L};
 
+    /* 已下发但基带尚未应答的锁网请求：MCFG 重载期间基带可能 20 多秒才应答，此时继续重发只会在 RIL 里排队堆积 */
+    private static final long LOCK_REQ_TIMEOUT_MS = 30_000L;
+    private static final long[] LOCK_REQ_OUTSTANDING_SINCE_MS = new long[]{0L, 0L};
+    private static final int MSG_LOCK_DONE = 0x5658;
+    private static final Handler LOCK_RESULT_HANDLER = new Handler(Looper.getMainLooper()) {
+        @Override
+        public void handleMessage(Message msg) {
+            if (msg.what != MSG_LOCK_DONE || msg.arg1 < 0 || msg.arg1 >= 2) {
+                return;
+            }
+            long waited;
+            synchronized (STATE_LOCK) {
+                waited = LOCK_REQ_OUTSTANDING_SINCE_MS[msg.arg1] > 0
+                        ? System.currentTimeMillis() - LOCK_REQ_OUTSTANDING_SINCE_MS[msg.arg1] : -1;
+                LOCK_REQ_OUTSTANDING_SINCE_MS[msg.arg1] = 0L;
+            }
+            Throwable err = null;
+            try {
+                Object ar = msg.obj;
+                if (ar != null) {
+                    Object ex = XposedHelpers.getObjectField(ar, "exception");
+                    if (ex instanceof Throwable) err = (Throwable) ex;
+                }
+            } catch (Throwable ignored) {
+            }
+            XposedBridge.log(TAG + "slot" + msg.arg1 + " manual selection answered after " + waited + " ms"
+                    + (err != null ? " (error: " + err + ")" : ""));
+        }
+    };
+
+    /** 该槽位不再由禁蜂窝管理（换成了别的卡）：清掉重载重锁状态，避免 90 秒窗口从错误时刻开始计时 */
+    private static void clearRelockState(int slotId) {
+        synchronized (STATE_LOCK) {
+            RELOCK_AFTER_RELOAD[slotId] = false;
+            LOCK_REQ_OUTSTANDING_SINCE_MS[slotId] = 0L;
+        }
+    }
+
     /** 读取并在超时后自动退出重锁模式；须在持有 STATE_LOCK 时调用 */
     private static boolean relockActiveLocked(int slotId) {
         if (!RELOCK_AFTER_RELOAD[slotId]) return false;
@@ -288,8 +326,9 @@ public final class CellBlockHook {
                     }
                 });
             }
-        } else if (isManagedByCellBlock(phone, slotId)) {
-            MAIN_HANDLER.post(() -> {
+        } else {
+            clearRelockState(slotId);
+            if (isManagedByCellBlock(phone, slotId)) MAIN_HANDLER.post(() -> {
                 Object p = getPhoneBySlot(cl, slotId);
                 if (p == null) {
                     return;
@@ -321,7 +360,12 @@ public final class CellBlockHook {
             if (now - LAST_LOCK_SEND_MS[slotId] < 1_000L) {
                 return; // 同一时刻的多路触发（ServiceState 回调 + 广播 + 守护）只发一次
             }
+            long outstanding = LOCK_REQ_OUTSTANDING_SINCE_MS[slotId];
+            if (outstanding > 0 && now - outstanding < LOCK_REQ_TIMEOUT_MS) {
+                return; // 上一条请求基带还没应答，不往 RIL 队列里再堆
+            }
             LAST_LOCK_SEND_MS[slotId] = now;
+            LOCK_REQ_OUTSTANDING_SINCE_MS[slotId] = now;
             SELF_AUTO_RESTORE_UNTIL_MS[slotId] = 0L;
             PENDING_RESYNC_AFTER_CALL[slotId] = false;
             LAST_LOCK_TRIGGER_MS[slotId] = now;
@@ -334,7 +378,8 @@ public final class CellBlockHook {
         boolean invoked = false;
         if (opInfo != null) {
             try {
-                XposedHelpers.callMethod(phone, "selectNetworkManually", opInfo, false, (Message) null);
+                Message done = Message.obtain(LOCK_RESULT_HANDLER, MSG_LOCK_DONE, slotId, 0);
+                XposedHelpers.callMethod(phone, "selectNetworkManually", opInfo, false, done);
                 invoked = true;
                 XposedBridge.log(TAG + "slot" + slotId + " selectNetworkManually(" + CellBlockConfig.BLOCK_PLMN + ", persist=false)");
             } catch (Throwable t) {
@@ -346,7 +391,7 @@ public final class CellBlockHook {
                 Object ci = XposedHelpers.getObjectField(phone, "mCi");
                 if (ci != null) {
                     XposedHelpers.callMethod(ci, "setNetworkSelectionModeManual",
-                            CellBlockConfig.BLOCK_PLMN, 0, (Message) null);
+                            CellBlockConfig.BLOCK_PLMN, 0, Message.obtain(LOCK_RESULT_HANDLER, MSG_LOCK_DONE, slotId, 0));
                     invoked = true;
                     XposedBridge.log(TAG + "slot" + slotId + " mCi.setNetworkSelectionModeManual(" + CellBlockConfig.BLOCK_PLMN + ")");
                 }
@@ -357,6 +402,10 @@ public final class CellBlockHook {
 
         if (invoked) {
             scheduleExternalRefresh(cl, slotId);
+        } else {
+            synchronized (STATE_LOCK) {
+                LOCK_REQ_OUTSTANDING_SINCE_MS[slotId] = 0L;
+            }
         }
     }
 
@@ -820,8 +869,11 @@ public final class CellBlockHook {
                         if (!inFlight) {
                             applyManualBlockPlmn(phone, i);
                         }
-                    } else if (isManagedByCellBlock(phone, i)) {
-                        restoreAutoNetworkSelection(phone, i);
+                    } else {
+                        clearRelockState(i);
+                        if (isManagedByCellBlock(phone, i)) {
+                            restoreAutoNetworkSelection(phone, i);
+                        }
                     }
                 } catch (Throwable ignored) {
                 }
