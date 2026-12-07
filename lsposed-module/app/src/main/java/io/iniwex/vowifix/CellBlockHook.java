@@ -1167,6 +1167,8 @@ public final class CellBlockHook {
                 RELOCK_AFTER_RELOAD[slotId] = true;
                 RELOCK_SINCE_MS[slotId] = System.currentTimeMillis();
                 LAST_LOCK_TRIGGER_MS[slotId] = 0L;
+                // 重载会让基带丢弃/延后应答之前的请求，不再把它当作"在途"，重载结束的 READY 时刻必须能立刻重发
+                LOCK_REQ_OUTSTANDING_SINCE_MS[slotId] = 0L;
                 XposedBridge.log(TAG + "slot" + slotId + " SIM reloading (" + simState + "), will relock as soon as it is back");
             }
         }
