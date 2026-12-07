@@ -670,6 +670,12 @@ elif [ -n "$CUR_BOOT_ID" ] && [ "$(cat "$BOOT_MARK" 2>/dev/null)" = "$CUR_BOOT_I
     sync_cell_block_rules "restart"
     sync_carrier_profile "restart"
 else
+    # 开机时基带同样会按 IMSI 自动选回原厂 MBN：先切配置档 MBN，再做开机 EFS 合并 + 刷新，
+    # 把「MBN 激活 + 刷新」合成同一次中断，而不是开机刷新后 60 秒再由守护激活一次
+    if profile_pre_swap; then
+        sleep 2
+        log_msg "INFO: [boot] profile MBN activated, merging EFS on the new config right away"
+    fi
     apply_patch_and_refresh "boot"
     [ -n "$CUR_BOOT_ID" ] && printf '%s' "$CUR_BOOT_ID" > "$BOOT_MARK"
 fi
